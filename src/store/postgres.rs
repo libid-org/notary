@@ -47,7 +47,7 @@ use super::{
     StoreError,
     WindowLimits,
 };
-use crate::client_ip::ClientKey;
+use libid_limits::ClientKey;
 
 /// How long startup waits for the database, connection and schema together.
 /// A database that is down should fail the process, not hang it.

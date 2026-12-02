@@ -39,13 +39,16 @@ e2e = []
 
 [dependencies]
 # ── libid-rs shared crates ──────────────────────────────────────────────────
-# libid-tlsn is git-only (upstream tlsn is not on crates.io); the other three
-# come from crates.io at the same release. libid-tlsn exposes libid-transcript
+# libid-tlsn is git-only (upstream tlsn is not on crates.io); libid-limits is
+# pinned by commit until a release carries it; the other three come from
+# crates.io at the same release. libid-tlsn exposes libid-transcript
 # types, so the `[patch]` below points its libid-transcript at the crates.io
 # copy: one copy of every type in the graph. The upstream `tlsn` git tag is
 # pinned by libid-tlsn and arrives the same way; the direct `tlsn` entry below
 # MUST name the same tag.
 libid-crypto = "0.9"
+# Per-client window limits and the client-IP reader, shared with the relayer.
+libid-limits = { git = "https://github.com/libid-org/libID-rs", rev = "5bdfdf0442cd887659dd22a97b7e36fadbaa6922" }
 libid-signer = "0.9"
 libid-tlsn = { git = "https://github.com/libid-org/libID-rs", tag = "v0.9.0" }
 libid-transcript = "0.9"
@@ -90,11 +93,7 @@ tower-http = { version = "0.7", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tungstenite = { version = "0.29", default-features = false }
-ipnet = "2"
 url = "2"
-humantime = "2"
-bytesize = "1"
-forwarded-header-value = "0.1.1"
 
 [dev-dependencies]
 # Boxes the test doubles' store calls; production dispatches statically.

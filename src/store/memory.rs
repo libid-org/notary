@@ -23,7 +23,7 @@ use super::{
     StoreError,
     WindowLimits,
 };
-use crate::client_ip::ClientKey;
+use libid_limits::ClientKey;
 
 /// Per-client counts kept in this process only.
 #[derive(Debug, Default)]
