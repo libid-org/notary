@@ -48,7 +48,7 @@ e2e = []
 # MUST name the same tag.
 libid-crypto = "0.9"
 # Per-client window limits and the client-IP reader, shared with the relayer.
-libid-limits = { git = "https://github.com/libid-org/libID-rs", rev = "5bdfdf0442cd887659dd22a97b7e36fadbaa6922" }
+libid-limits = { git = "https://github.com/libid-org/libID-rs", rev = "80fd23ccb25fe8ab74c632f24f7b9b96ed59b4c9" }
 libid-signer = "0.9"
 libid-tlsn = { git = "https://github.com/libid-org/libID-rs", tag = "v0.9.0" }
 libid-transcript = "0.9"
