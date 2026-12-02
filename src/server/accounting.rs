@@ -4,9 +4,10 @@
 
 use std::sync::Arc;
 
+use libid_limits::ClientKey;
+
 use super::NotaryState;
 use crate::{
-    client_ip::ClientKey,
     limits::DataCap,
     store::{
         Dimension,

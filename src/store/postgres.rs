@@ -1,6 +1,7 @@
 //! The shared store: every replica's counts in one Postgres.
 //!
-//! Every comparison, and every window's start, uses the database's clock.
+//! Every comparison, and every window's start, uses the database's clock:
+//! the windows are `WindowLimits::at` the database's `now()`.
 //! Pods disagree about the time by whatever their clocks drift; one clock
 //! means one answer, and a lease's expiry means the same thing to the pod
 //! that took it and the pod that sweeps it.
@@ -47,7 +48,10 @@ use super::{
     StoreError,
     WindowLimits,
 };
-use crate::client_ip::ClientKey;
+use libid_limits::{
+    ClientKey,
+    Window,
+};
 
 /// How long startup waits for the database, connection and schema together.
 /// A database that is down should fail the process, not hang it.
@@ -96,6 +100,7 @@ const COUNT_LIVE_LEASES: &str = include_str!("sql/count_live_leases.sql");
 const INSERT_LEASE: &str = include_str!("sql/insert_lease.sql");
 const DELETE_LEASE: &str = include_str!("sql/delete_lease.sql");
 const SWEEP_LEASES: &str = include_str!("sql/sweep_leases.sql");
+const NOW_SECS: &str = include_str!("sql/now_secs.sql");
 const READ_WINDOW: &str = include_str!("sql/read_window.sql");
 const UPSERT_WINDOW: &str = include_str!("sql/upsert_window.sql");
 const SWEEP_WINDOWS: &str = include_str!("sql/sweep_windows.sql");
@@ -185,13 +190,24 @@ fn as_db_units(units: u64) -> Result<i64, StoreError> {
         .map_err(|_| StoreError(format!("{units} units do not fit a bigint")))
 }
 
-/// What `client` has used of `dimension` in the current window of length
-/// `window`; nothing, if no row yet.
+/// The windows of `limits` at the database's `now()`. Inside a transaction
+/// that is the transaction's start, the same for every statement in it.
+async fn windows<'e, E>(exec: E, limits: &WindowLimits) -> Result<Vec<Window>, StoreError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let now: i64 = sqlx::query_scalar(NOW_SECS).fetch_one(exec).await?;
+    let now = u64::try_from(now)
+        .map_err(|_| StoreError(format!("the database's clock reads {now}s")))?;
+    Ok(limits.at(now))
+}
+
+/// What `client` has used of `dimension` in `window`; nothing, if no row yet.
 async fn used<'e, E>(
     exec: E,
     client: &str,
     dimension: Dimension,
-    window: Duration,
+    window: &Window,
 ) -> Result<u64, StoreError>
 where
     E: Executor<'e, Database = Postgres>,
@@ -199,18 +215,19 @@ where
     let used: Option<i64> = sqlx::query_scalar(READ_WINDOW)
         .bind(client)
         .bind(dimension.as_str())
-        .bind(as_db_units(window.as_secs())?)
+        .bind(as_db_units(window.secs)?)
+        .bind(as_db_units(window.start)?)
         .fetch_optional(exec)
         .await?;
     Ok(used.map_or(0, |u| u64::try_from(u).unwrap_or(0)))
 }
 
-/// Add `units` to `client`'s current window of length `window`.
+/// Add `units` to `client`'s `window`.
 async fn add<'e, E>(
     exec: E,
     client: &str,
     dimension: Dimension,
-    window: Duration,
+    window: &Window,
     units: i64,
 ) -> Result<(), StoreError>
 where
@@ -219,7 +236,8 @@ where
     sqlx::query(UPSERT_WINDOW)
         .bind(client)
         .bind(dimension.as_str())
-        .bind(as_db_units(window.as_secs())?)
+        .bind(as_db_units(window.secs)?)
+        .bind(as_db_units(window.start)?)
         .bind(units)
         .execute(exec)
         .await?;
@@ -270,23 +288,23 @@ impl LimitStore for PostgresStore {
         units: u64,
         limits: &WindowLimits,
     ) -> Result<bool, StoreError> {
-        let windows = limits.distinct();
-        if windows.is_empty() {
+        if limits.is_empty() {
             return Ok(true);
         }
         let client = client.to_string();
         let mut tx = self.begin().await?;
         lock_client(&mut tx, &client).await?;
+        let windows = windows(&mut *tx, limits).await?;
         for w in &windows {
-            let used = used(&mut *tx, &client, dimension, w.window).await?;
-            if used.saturating_add(units) > w.limit {
+            let used = used(&mut *tx, &client, dimension, w).await?;
+            if !w.fits(used, units) {
                 tx.commit().await?;
                 return Ok(false);
             }
         }
         let db_units = as_db_units(units)?;
         for w in &windows {
-            add(&mut *tx, &client, dimension, w.window, db_units).await?;
+            add(&mut *tx, &client, dimension, w, db_units).await?;
         }
         tx.commit().await?;
         Ok(true)
@@ -299,10 +317,13 @@ impl LimitStore for PostgresStore {
         units: u64,
         limits: &WindowLimits,
     ) -> Result<bool, StoreError> {
+        if limits.is_empty() {
+            return Ok(true);
+        }
         let client = client.to_string();
-        for w in limits.distinct() {
-            let used = used(&self.pool, &client, dimension, w.window).await?;
-            if used.saturating_add(units) > w.limit {
+        for w in windows(&self.pool, limits).await? {
+            let used = used(&self.pool, &client, dimension, &w).await?;
+            if !w.fits(used, units) {
                 return Ok(false);
             }
         }
@@ -316,8 +337,7 @@ impl LimitStore for PostgresStore {
         units: u64,
         limits: &WindowLimits,
     ) -> Result<(), StoreError> {
-        let windows = limits.distinct();
-        if windows.is_empty() {
+        if limits.is_empty() {
             return Ok(());
         }
         let db_units = as_db_units(units)?;
@@ -325,8 +345,8 @@ impl LimitStore for PostgresStore {
         // One transaction: a connection lost mid-way must not leave the
         // short windows charged and the long ones not.
         let mut tx = self.begin().await?;
-        for w in windows {
-            add(&mut *tx, &client, dimension, w.window, db_units).await?;
+        for w in windows(&mut *tx, limits).await? {
+            add(&mut *tx, &client, dimension, &w, db_units).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -456,6 +476,38 @@ mod tests {
             return Ok(());
         };
         assert_eq!(counts_granted_to_twenty_racers(Arc::new(store)).await?, 4);
+        Ok(())
+    }
+
+    /// A window starts where the database's clock says: the hour `now()`
+    /// falls in, read before and after the charge in case it crosses one.
+    #[tokio::test]
+    async fn a_window_starts_on_the_databases_clock() -> Result<(), StoreError> {
+        let Some(store) = store().await? else {
+            return Ok(());
+        };
+        let hour_start = "SELECT floor(extract(epoch FROM now()) / 3600)::bigint * 3600";
+        let client = fresh_client();
+        let limits = "5/1h".parse::<WindowLimits>().unwrap();
+        let before: i64 = sqlx::query_scalar(hour_start)
+            .fetch_one(&store.pool)
+            .await?;
+        store.charge(&client, Dimension::Bytes, 3, &limits).await?;
+        let after: i64 = sqlx::query_scalar(hour_start)
+            .fetch_one(&store.pool)
+            .await?;
+        let (secs, start, units): (i64, i64, i64) = sqlx::query_as(
+            "SELECT window_secs, extract(epoch FROM window_start)::bigint, units \
+             FROM notary_windows WHERE client_key = $1",
+        )
+        .bind(client.to_string())
+        .fetch_one(&store.pool)
+        .await?;
+        assert_eq!((secs, units), (3600, 3));
+        assert!(
+            start == before || start == after,
+            "{start} not {before}/{after}"
+        );
         Ok(())
     }
 

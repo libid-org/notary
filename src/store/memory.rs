@@ -23,7 +23,10 @@ use super::{
     StoreError,
     WindowLimits,
 };
-use crate::client_ip::ClientKey;
+use libid_limits::{
+    ClientKey,
+    Window,
+};
 
 /// Per-client counts kept in this process only.
 #[derive(Debug, Default)]
@@ -67,19 +70,12 @@ struct WindowKey {
 }
 
 impl WindowKey {
-    /// The window of length `window` that `now` (since the epoch) falls in.
-    fn at(
-        client: ClientKey,
-        dimension: Dimension,
-        window: Duration,
-        now: Duration,
-    ) -> Self {
-        let window_secs = window.as_secs().max(1);
+    fn new(client: ClientKey, dimension: Dimension, window: &Window) -> Self {
         Self {
             client,
             dimension,
-            window_secs,
-            window_start_secs: now.as_secs() / window_secs * window_secs,
+            window_secs: window.secs,
+            window_start_secs: window.start,
         }
     }
 
@@ -112,10 +108,9 @@ impl Inner {
         limits: &WindowLimits,
         now: Duration,
     ) -> bool {
-        limits.distinct().iter().all(|w| {
-            let key = WindowKey::at(*client, dimension, w.window, now);
-            let used = self.windows.get(&key).copied().unwrap_or(0);
-            used.saturating_add(units) <= w.limit
+        limits.at(now.as_secs()).iter().all(|w| {
+            let key = WindowKey::new(*client, dimension, w);
+            w.fits(self.windows.get(&key).copied().unwrap_or(0), units)
         })
     }
 
@@ -128,8 +123,8 @@ impl Inner {
         limits: &WindowLimits,
         now: Duration,
     ) {
-        for w in limits.distinct() {
-            let key = WindowKey::at(*client, dimension, w.window, now);
+        for w in limits.at(now.as_secs()) {
+            let key = WindowKey::new(*client, dimension, &w);
             let used = self.windows.entry(key).or_insert(0);
             *used = used.saturating_add(units);
         }
@@ -245,8 +240,8 @@ mod tests {
     #[test]
     fn a_window_is_keyed_by_the_period_it_started_in() {
         let (c, d) = (fresh_client(), Dimension::Bytes);
-        let minute = Duration::from_secs(60);
-        let at = |secs| WindowKey::at(c, d, minute, Duration::from_secs(secs));
+        let minute = "1/1m".parse::<WindowLimits>().unwrap();
+        let at = |secs| WindowKey::new(c, d, &minute.at(secs)[0]);
         assert_eq!(at(120).window_start_secs, 120);
         assert_eq!(at(179).window_start_secs, 120);
         assert_eq!(at(180).window_start_secs, 180);
