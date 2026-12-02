@@ -16,6 +16,7 @@
 //! JWKS reading live in the keeper, on libid-rs's primitives.
 
 pub mod cli;
+mod client_ip;
 pub mod config;
 pub mod error;
 pub mod limits;
