@@ -33,7 +33,14 @@ struct InfoResponse {
     version: String,
     #[serde(rename = "publicKey")]
     public_key: String,
+    /// The OT extension under Ferret's bootstrap, so a browser can load the matching prover:
+    /// provers built on KOS and on SoftSpoken cannot set up with each other.
+    ot: &'static str,
 }
+
+/// What `/info` names as [`InfoResponse::ot`]: SoftSpoken at k = 8. Notaries before 0.8.0
+/// send no `ot` and run KOS.
+const OT_EXTENSION: &str = "softspoken-8";
 
 /// The HTTP routes. With `internal_proxy_route` the internal ProxyMode
 /// route is mounted beside the public one; without it that path is a 404
@@ -60,6 +67,7 @@ async fn info_handler(State(state): State<NotaryState>) -> Json<InfoResponse> {
     Json(InfoResponse {
         version: format!("v{}", env!("CARGO_PKG_VERSION")),
         public_key: state.public_key_hex.clone(),
+        ot: OT_EXTENSION,
     })
 }
 

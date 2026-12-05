@@ -6,7 +6,7 @@
 //!   attestation of platform-ceremonies section 4.1 is written back down the
 //!   socket the prover opened. Nothing here dispatches on the server name: the
 //!   record carries it, and the contract that reads the record pins it.
-//! - **GET  /info**: returns `{version, publicKey}` — compatible with tlsn-js.
+//! - **GET  /info**: returns `{version, publicKey, ot}` — compatible with tlsn-js.
 //! - **GET  /healthcheck**: `{"status":"ok"}`, or 503 `{"status":"draining"}`
 //!   once the process has been told to stop.
 //! - **GET /notarize-proxy** (WS upgrade): ProxyMode session followed by one

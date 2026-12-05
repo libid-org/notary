@@ -50,6 +50,8 @@ async fn info_works() {
         .expect("info json");
     assert_eq!(info["publicKey"], TEST_PUBKEY);
     assert_eq!(info["version"], format!("v{}", env!("CARGO_PKG_VERSION")));
+    // Browsers pick the prover bundle by it: KOS and SoftSpoken provers cannot set up together.
+    assert_eq!(info["ot"], "softspoken-8");
 
     handle.shutdown();
 }

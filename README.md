@@ -10,8 +10,10 @@ are grateful to the TLSNotary contributors for building and sharing the
 excellent protocol that makes this service possible.
 
 Builds use [`tlsn`](https://github.com/tlsnotary/tlsn) from TLSNotary's release
-tag `v0.1.0-beta.1` (commit 40a0695), pinned in `Cargo.toml`; `Cargo.lock`
-records the commit.
+tag `v0.1.0-beta.1` (commit 40a0695), pinned in `Cargo.toml` and patched to
+[libid-org/tlsn](https://github.com/libid-org/tlsn)'s fork of that tag, which
+bootstraps Ferret with SoftSpoken instead of KOS; `Cargo.lock` records the
+commit.
 
 The libID notary service. One binary, one signing identity, one record.
 
@@ -55,7 +57,7 @@ On the public port:
 
 | Route | What it does |
 |---|---|
-| `GET /info` | `{version, publicKey}`: compressed SEC1 notary public key, hex |
+| `GET /info` | `{version, publicKey, ot}`: compressed SEC1 notary public key, hex; `ot` names the OT extension under Ferret's bootstrap (`softspoken-8`; absent before 0.8.0, which runs KOS), so a browser loads the matching prover |
 | `GET /healthcheck` | `200` while serving; `503` from SIGTERM until the process exits. Point health checks here, not at `/` |
 | `WS /notarize-proxy` | ProxyMode session, then one binary message carrying the length-prefixed attestation of platform-ceremonies section 4.1 |
 | `WS /internal/notarize-proxy` | The same session for our own services, no per-client limits, its own pool; `404` unless `--internal-proxy-route`, `403` behind a proxy header |
