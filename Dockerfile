@@ -2,7 +2,7 @@
 #
 # Both base images are pinned by the digest of their multi-platform index, so
 # the pin covers every architecture and a build reads the same bytes until
-# Dependabot moves the digest. The builder's Rust is CI's `RUST_VERSION`.
+# Dependabot moves the digest.
 #
 # Pin the builder to bookworm so its glibc matches the bookworm-slim runtime
 # stage below. A bare `-slim` tag floats to newer Debian (trixie), producing
