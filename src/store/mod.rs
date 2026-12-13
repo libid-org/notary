@@ -29,130 +29,15 @@ use std::{
     time::Duration,
 };
 
-use bytesize::ByteSize;
+use libid_limits::ClientKey;
+pub use libid_limits::WindowLimits;
 use url::Url;
-
-use crate::client_ip::ClientKey;
 
 mod memory;
 mod postgres;
 
 pub use memory::MemoryStore;
 pub use postgres::PostgresStore;
-
-/// At most `limit` units per `window`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowLimit {
-    pub limit: u64,
-    pub window: Duration,
-}
-
-/// A set of windows that must all have room, e.g. a minute, a half hour and
-/// an hour. Empty means the dimension is unlimited.
-///
-/// Parsed from a comma-separated list of `<limit>/<window>`. A limit is a
-/// count, or bytes with a `KB`/`MB`/`GB` suffix (powers of ten). A window is
-/// `<n>s`, `<n>m` or `<n>h`.
-///
-/// ```text
-/// 10/1m,60/30m,100/1h
-/// 100MB/1m,600MB/30m,1GB/1h
-/// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WindowLimits(pub Vec<WindowLimit>);
-
-impl FromStr for WindowLimits {
-    type Err = String;
-
-    /// Parse a spec; the empty string is "unlimited".
-    fn from_str(spec: &str) -> Result<Self, Self::Err> {
-        let spec = spec.trim();
-        if spec.is_empty() {
-            return Ok(Self::default());
-        }
-        let mut out = Vec::new();
-        for entry in spec.split(',') {
-            let entry = entry.trim();
-            let (limit, window) = entry.split_once('/').ok_or_else(|| {
-                format!("'{entry}': expected <limit>/<window>, e.g. 10/1m or 100MB/1h")
-            })?;
-            out.push(WindowLimit {
-                limit: parse_units(limit.trim())?,
-                window: parse_window(window.trim())?,
-            });
-        }
-        out.sort_by_key(|w| w.window);
-        Ok(Self(out))
-    }
-}
-
-impl WindowLimits {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// The longest window, which is how long any count has to be kept.
-    pub fn longest(&self) -> Option<Duration> {
-        self.0.iter().map(|w| w.window).max()
-    }
-
-    /// The windows a store keys on: one per length, the tightest limit
-    /// winning. Two entries of the same length name the same row, and
-    /// counting once per entry would charge every unit twice.
-    pub fn distinct(&self) -> Vec<WindowLimit> {
-        let mut out: Vec<WindowLimit> = Vec::with_capacity(self.0.len());
-        for w in &self.0 {
-            match out.iter_mut().find(|o| o.window == w.window) {
-                Some(o) => o.limit = o.limit.min(w.limit),
-                None => out.push(*w),
-            }
-        }
-        out
-    }
-}
-
-impl fmt::Display for WindowLimits {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.is_empty() {
-            return write!(f, "unlimited");
-        }
-        for (i, w) in self.0.iter().enumerate() {
-            if i > 0 {
-                write!(f, ",")?;
-            }
-            write!(f, "{}/{}s", w.limit, w.window.as_secs())?;
-        }
-        Ok(())
-    }
-}
-
-fn parse_units(s: &str) -> Result<u64, String> {
-    let n = match s.parse::<u64>() {
-        Ok(n) => n,
-        Err(_) => s
-            .parse::<ByteSize>()
-            .map(|size| size.as_u64())
-            .map_err(|_| format!("'{s}': not a count (10) or a size (100MB)"))?,
-    };
-    if n == 0 {
-        return Err(format!(
-            "'{s}': a limit of 0 admits nothing; omit the window instead"
-        ));
-    }
-    Ok(n)
-}
-
-fn parse_window(s: &str) -> Result<Duration, String> {
-    let window =
-        humantime::parse_duration(s).map_err(|error| format!("'{s}': {error}"))?;
-    if window.is_zero() {
-        return Err(format!("'{s}': a window of zero length"));
-    }
-    if window.subsec_nanos() != 0 {
-        return Err(format!("'{s}': a window is whole seconds"));
-    }
-    Ok(window)
-}
 
 /// What a window counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -512,67 +397,6 @@ impl fmt::Display for PostgresUrl {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_window_spec_parses_counts_and_sizes() {
-        let w = "10/1m, 60/30m,100/1h".parse::<WindowLimits>().unwrap();
-        assert_eq!(
-            w.0,
-            vec![
-                WindowLimit {
-                    limit: 10,
-                    window: Duration::from_secs(60)
-                },
-                WindowLimit {
-                    limit: 60,
-                    window: Duration::from_secs(1800)
-                },
-                WindowLimit {
-                    limit: 100,
-                    window: Duration::from_secs(3600)
-                },
-            ]
-        );
-        let b = "100MB/1m,1GB/1h".parse::<WindowLimits>().unwrap();
-        assert_eq!(b.0[0].limit, 100_000_000);
-        assert_eq!(b.0[1].limit, 1_000_000_000);
-        assert_eq!(b.longest(), Some(Duration::from_secs(3600)));
-    }
-
-    #[test]
-    fn an_empty_spec_is_unlimited_and_a_bad_one_says_why() {
-        assert!("".parse::<WindowLimits>().unwrap().is_empty());
-        assert!("  ".parse::<WindowLimits>().unwrap().is_empty());
-        assert!("10"
-            .parse::<WindowLimits>()
-            .unwrap_err()
-            .contains("<limit>/<window>"));
-        assert!("10/1".parse::<WindowLimits>().unwrap_err().contains("unit"));
-        assert!("0/1m"
-            .parse::<WindowLimits>()
-            .unwrap_err()
-            .contains("admits nothing"));
-        assert!("10/0m"
-            .parse::<WindowLimits>()
-            .unwrap_err()
-            .contains("zero"));
-        assert!("ten/1m".parse::<WindowLimits>().is_err());
-    }
-
-    #[test]
-    fn windows_sort_shortest_first() {
-        let w = "100/1h,10/1m".parse::<WindowLimits>().unwrap();
-        assert_eq!(w.0[0].window, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn two_limits_on_one_window_count_as_the_tighter_one() {
-        let w = "10/1m,5/1m,100/1h".parse::<WindowLimits>().unwrap();
-        let d = w.distinct();
-        assert_eq!(d.len(), 2);
-        assert_eq!(d[0].limit, 5);
-        assert_eq!(d[1].limit, 100);
-    }
 
     #[test]
     fn a_password_is_redacted_and_the_rest_kept() {
