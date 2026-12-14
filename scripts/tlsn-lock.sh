@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Assert that Cargo.lock resolves every tlsnotary/tlsn crate to one commit.
+# Assert that Cargo.lock resolves every tlsn crate to one commit.
 # The manifest pins tlsn by tag, and a tag can move; the lock records the
 # commit the tag pointed at, so this check holds the build to that commit.
 #
@@ -11,11 +11,12 @@ set -euo pipefail
 expected="${1:?usage: tlsn-lock.sh <40-hex commit>}"
 lock="Cargo.lock"
 
-# tlsnotary/tlsn only: tlsn-utils and the other tlsnotary repos pin their own revs.
-sources="$(grep -E '^source = "git\+https://github\.com/tlsnotary/tlsn(\.git)?[?#]' "$lock" || true)"
+# Any owner's tlsn repo (the [patch] moves it to libid-org's fork); tlsn-utils
+# and the other tlsnotary repos pin their own revs.
+sources="$(grep -E '^source = "git\+https://github\.com/[^/]+/tlsn(\.git)?[?#]' "$lock" || true)"
 
 if [ -z "$sources" ]; then
-  echo "::error::$lock has no tlsnotary/tlsn source line" >&2
+  echo "::error::$lock has no tlsn source line" >&2
   exit 1
 fi
 

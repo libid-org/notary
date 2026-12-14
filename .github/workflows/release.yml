@@ -82,8 +82,8 @@ jobs:
 
       # No required status check guards main, so a lock merged past a red
       # tlsn-lock job would still release; the release checks it again.
-      - name: Every tlsn crate resolves to v0.1.0-beta.1's commit
-        run: ./scripts/tlsn-lock.sh 40a069565a2eaecbb5e691dbc634be20e8498daf
+      - name: Every tlsn crate resolves to the patched fork's commit
+        run: ./scripts/tlsn-lock.sh c06c93d2d34bf415942d3901e3894b2a893399c6
 
       - name: Formatting (nightly rustfmt)
         run: cargo +"$NIGHTLY" fmt --all -- --check

@@ -1,6 +1,6 @@
 [package]
 name = "notary"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 # The real floor, inherited from libid-rs (and the original monorepo before it):
 #   * TLSNotary's `mpz` graph declares Rust 1.95;
@@ -118,3 +118,14 @@ libc = "0.2"
 # workspace; this points it at the crates.io copy the notary names above.
 [patch."https://github.com/libid-org/libID-rs"]
 libid-transcript = "0.9"
+
+# tlsn v0.1.0-beta.1 with Ferret's bootstrap on SoftSpoken (k = 8) instead of KOS
+# (libid-org/tlsn, over libid-org/mpz's port): the prover's fixed setup upload falls from
+# ~1.19 MB to ~0.15 MB. One patch moves every tlsn in the graph, libid-tlsn's included, so
+# the server and the wasm bundle (read back from Cargo.lock) stay one version. Provers on
+# KOS cannot set up with this notary; /info names `ot` so browsers load the matching one.
+[patch."https://github.com/tlsnotary/tlsn"]
+tlsn = { git = "https://github.com/libid-org/tlsn", rev = "c06c93d2d34bf415942d3901e3894b2a893399c6" }
+tlsn-sdk-core = { git = "https://github.com/libid-org/tlsn", rev = "c06c93d2d34bf415942d3901e3894b2a893399c6" }
+tlsn-server-fixture = { git = "https://github.com/libid-org/tlsn", rev = "c06c93d2d34bf415942d3901e3894b2a893399c6" }
+tlsn-server-fixture-certs = { git = "https://github.com/libid-org/tlsn", rev = "c06c93d2d34bf415942d3901e3894b2a893399c6" }
