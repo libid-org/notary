@@ -39,16 +39,16 @@ e2e = []
 
 [dependencies]
 # ── libid-rs shared crates ──────────────────────────────────────────────────
-# libid-tlsn is git-only (upstream tlsn is not on crates.io); libid-limits is
-# pinned by commit until a release carries it; the other three come from
-# crates.io at the same release. libid-tlsn exposes libid-transcript
+# libid-tlsn is git-only (upstream tlsn is not on crates.io); the others come
+# from crates.io at the same release, except libid-limits: it uses no other
+# libID crate, so its version is its own. libid-tlsn exposes libid-transcript
 # types, so the `[patch]` below points its libid-transcript at the crates.io
 # copy: one copy of every type in the graph. The upstream `tlsn` git tag is
 # pinned by libid-tlsn and arrives the same way; the direct `tlsn` entry below
 # MUST name the same tag.
 libid-crypto = "0.9"
 # Per-client window limits and the client-IP reader, shared with the relayer.
-libid-limits = { git = "https://github.com/libid-org/libID-rs", rev = "80fd23ccb25fe8ab74c632f24f7b9b96ed59b4c9" }
+libid-limits = "0.10"
 libid-signer = "0.9"
 libid-tlsn = { git = "https://github.com/libid-org/libID-rs", tag = "v0.9.0" }
 libid-transcript = "0.9"

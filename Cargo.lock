@@ -3630,8 +3630,9 @@ dependencies = [
 
 [[package]]
 name = "libid-limits"
-version = "0.9.0"
-source = "git+https://github.com/libid-org/libID-rs?rev=80fd23ccb25fe8ab74c632f24f7b9b96ed59b4c9#80fd23ccb25fe8ab74c632f24f7b9b96ed59b4c9"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1c284ab157064c9f00660c7b299f3a2de646b9974d564d4d4388c8d0707d23b"
 dependencies = [
  "bytesize",
  "forwarded-header-value",
