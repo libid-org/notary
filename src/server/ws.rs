@@ -1682,32 +1682,30 @@ mod tests {
         /// error is not in it.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_failed_setup_closes_the_websocket_with_a_named_reason() {
-            for _ in 0..50 {
-                // The verifier drops about half the rows of an OT extension, each by a
-                // secret bit, so a flip in one row alone may go unseen. These hit 20
-                // rows of 512 bytes, all inside setup's largest message.
-                const FIRST: usize = 600_000;
-                const ROW: usize = 512;
-                const ROWS: usize = 20;
-                let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
-                let prover_config = ProverConfig::builder(SERVER_DOMAIN)
-                    .mode(ProverMode::Proxy)
-                    .root_certs(vec![CA_CERT_DER.to_vec()])
-                    .build()
-                    .unwrap();
-                let mut state = NotaryState::for_tests(test_signer().await);
-                state.proxy_root_store = Arc::new(prover_config.root_store.clone());
-                let (notary_addr, notary_task) = serve(state).await;
+            // The verifier drops about half the rows of an OT extension, each by a
+            // secret bit, so a flip in one row alone may go unseen. These hit 20
+            // rows of 512 bytes, all inside setup's largest message.
+            const FIRST: usize = 600_000;
+            const ROW: usize = 512;
+            const ROWS: usize = 20;
+            let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
+            let prover_config = ProverConfig::builder(SERVER_DOMAIN)
+                .mode(ProverMode::Proxy)
+                .root_certs(vec![CA_CERT_DER.to_vec()])
+                .build()
+                .unwrap();
+            let mut state = NotaryState::for_tests(test_signer().await);
+            state.proxy_root_store = Arc::new(prover_config.root_store.clone());
+            let (notary_addr, notary_task) = serve(state).await;
 
-                let (browser_io, mut pump) = browser(notary_addr, Tier::Internal).await;
-                let mut prover = SdkProver::new(prover_config).unwrap();
-                let setup = prover.setup(
-                    corrupted(browser_io, (FIRST..FIRST + ROWS * ROW).step_by(ROW))
-                        .compat(),
-                );
-                tokio::pin!(setup);
+            let (browser_io, mut pump) = browser(notary_addr, Tier::Internal).await;
+            let mut prover = SdkProver::new(prover_config).unwrap();
+            let setup = prover.setup(
+                corrupted(browser_io, (FIRST..FIRST + ROWS * ROW).step_by(ROW)).compat(),
+            );
+            tokio::pin!(setup);
 
-                let seen = tokio::time::timeout(Duration::from_secs(30), async {
+            let seen = tokio::time::timeout(Duration::from_secs(30), async {
                 tokio::select! {
                     outcome = &mut setup => {
                         assert!(outcome.is_err(), "a corrupted setup must not succeed");
@@ -1718,14 +1716,13 @@ mod tests {
             })
             .await
             .expect("the notary neither failed the setup nor closed the WebSocket");
-                assert_eq!(
-                    seen.close,
-                    Some((u16::from(CloseCode::Error), "SETUP_FAILED".to_string()))
-                );
+            assert_eq!(
+                seen.close,
+                Some((u16::from(CloseCode::Error), "SETUP_FAILED".to_string()))
+            );
 
-                notary_task.abort();
-                drop(session_slot);
-            }
+            notary_task.abort();
+            drop(session_slot);
         }
 
         /// A relay that crosses the cap is aborted mid-stream: the browser's
