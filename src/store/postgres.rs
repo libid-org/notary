@@ -1,7 +1,7 @@
 //! The shared store: every replica's counts in one Postgres.
 //!
 //! Every comparison, and every window's start, uses the database's clock:
-//! the windows are `WindowLimits::at` the database's `now()`.
+//! the windows are `WindowLimits::at` its time.
 //! Pods disagree about the time by whatever their clocks drift; one clock
 //! means one answer, and a lease's expiry means the same thing to the pod
 //! that took it and the pod that sweeps it.
@@ -10,7 +10,9 @@
 //! replicas doing that for the same client at once must not both see room.
 //! Each takes a transaction-scoped advisory lock on the client's key first,
 //! so the read-then-write of one client is serialised across every replica
-//! while different clients never wait on each other.
+//! while different clients never wait on each other. What follows the lock
+//! takes the time from `statement_timestamp()`: `now()` is the transaction's
+//! start, and a window or a lease may have ended during the wait.
 //!
 //! The lock only orders what is read after it: every transaction here is
 //! begun `READ COMMITTED` explicitly, so the read sees what the previous
@@ -190,8 +192,8 @@ fn as_db_units(units: u64) -> Result<i64, StoreError> {
         .map_err(|_| StoreError(format!("{units} units do not fit a bigint")))
 }
 
-/// The windows of `limits` at the database's `now()`. Inside a transaction
-/// that is the transaction's start, the same for every statement in it.
+/// The windows of `limits` at the database's time when this is asked: read it
+/// after the client's lock, and once for all the windows of a call.
 async fn windows<'e, E>(exec: E, limits: &WindowLimits) -> Result<Vec<Window>, StoreError>
 where
     E: Executor<'e, Database = Postgres>,
@@ -508,6 +510,117 @@ mod tests {
             start == before || start == after,
             "{start} not {before}/{after}"
         );
+        Ok(())
+    }
+
+    /// A client's lock, held as another replica's transaction holds it.
+    struct HeldLock(Transaction<'static, Postgres>);
+
+    impl HeldLock {
+        async fn take(
+            store: &PostgresStore,
+            client: &ClientKey,
+        ) -> Result<Self, StoreError> {
+            let mut tx = store.begin().await?;
+            lock_client(&mut tx, &client.to_string()).await?;
+            Ok(Self(tx))
+        }
+
+        /// Let go after `secs`; the database's clock just before, in Unix
+        /// microseconds. Stay under `lock_timeout`, or the waiter fails.
+        async fn release_after(mut self, secs: f64) -> Result<i64, StoreError> {
+            sqlx::query("SELECT pg_sleep($1)")
+                .bind(secs)
+                .execute(&mut *self.0)
+                .await?;
+            let released = sqlx::query_scalar(
+                "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
+            )
+            .fetch_one(&mut *self.0)
+            .await?;
+            self.0.commit().await?;
+            Ok(released)
+        }
+    }
+
+    /// The only lease allowed runs out while the next call waits for the
+    /// client's lock: that call finds room.
+    #[tokio::test]
+    async fn a_lease_that_ends_during_the_wait_is_not_counted() -> Result<(), StoreError>
+    {
+        let Some(store) = store().await? else {
+            return Ok(());
+        };
+        let client = fresh_client();
+        store
+            .try_lease(&client, 1, Duration::from_millis(500))
+            .await?
+            .expect("first lease");
+        let held = HeldLock::take(&store, &client).await?;
+        let (lease, _) = tokio::try_join!(
+            store.try_lease(&client, 1, Duration::from_secs(60)),
+            held.release_after(0.6),
+        )?;
+        assert!(lease.is_some(), "the first lease has ended");
+        Ok(())
+    }
+
+    /// A lease lasts its whole time from the lock on: the wait for the lock
+    /// takes nothing off it.
+    #[tokio::test]
+    async fn a_lease_lasts_its_whole_time_after_the_wait() -> Result<(), StoreError> {
+        let Some(store) = store().await? else {
+            return Ok(());
+        };
+        let client = fresh_client();
+        let held = HeldLock::take(&store, &client).await?;
+        let (lease, released) = tokio::try_join!(
+            store.try_lease(&client, 1, Duration::from_secs(60)),
+            held.release_after(0.5),
+        )?;
+        let expires: i64 = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM expires_at) * 1000000)::bigint \
+             FROM notary_leases WHERE lease_id = $1",
+        )
+        .bind(lease.expect("room for one").0)
+        .fetch_one(&store.pool)
+        .await?;
+        let lasts = expires - released;
+        assert!(lasts >= 60_000_000, "{lasts} us left at the lock");
+        Ok(())
+    }
+
+    /// Units go to the window open once the client's lock is held, not to
+    /// one that ended during the wait.
+    #[tokio::test]
+    async fn a_window_that_ends_during_the_wait_takes_no_units() -> Result<(), StoreError>
+    {
+        let Some(store) = store().await? else {
+            return Ok(());
+        };
+        let client = fresh_client();
+        let limits = "5/1s".parse::<WindowLimits>().unwrap();
+        // From 0.4 into a second, a wait of 0.7 s ends in the next one.
+        sqlx::query(
+            "SELECT pg_sleep(mod(1.4 - mod(extract(epoch FROM now()), 1), 1)::float8)",
+        )
+        .execute(&store.pool)
+        .await?;
+        let held = HeldLock::take(&store, &client).await?;
+        let (counted, released) = tokio::try_join!(
+            store.count(&client, Dimension::Upgrades, 1, &limits),
+            held.release_after(0.7),
+        )?;
+        assert!(counted, "the client's first unit");
+        let start: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM window_start)::bigint \
+             FROM notary_windows WHERE client_key = $1",
+        )
+        .bind(client.to_string())
+        .fetch_one(&store.pool)
+        .await?;
+        let open = released / 1_000_000;
+        assert!(start >= open, "counted at {start}, the lock came at {open}");
         Ok(())
     }
 
