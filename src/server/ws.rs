@@ -1258,7 +1258,9 @@ mod tests {
     /// `tests/resource_limits.rs`, through the public surface.)
     mod limits {
         use std::{
+            iter::StepBy,
             net::SocketAddr,
+            ops::Range,
             sync::Arc,
             time::Duration,
         };
@@ -1643,9 +1645,9 @@ mod tests {
             drop(session_slot);
         }
 
-        /// `browser_io` with one bit flipped in byte `at` of what the prover
-        /// sends, as a prover that computes a wrong value would send it.
-        fn corrupted(browser_io: DuplexStream, at: usize) -> DuplexStream {
+        /// `browser_io` with one bit flipped in each byte of `at` that the prover
+        /// sends, as a prover that computes wrong values would send them.
+        fn corrupted(browser_io: DuplexStream, at: StepBy<Range<usize>>) -> DuplexStream {
             let (prover_io, corrupting_io) =
                 tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
             tokio::spawn(async move {
@@ -1655,8 +1657,10 @@ mod tests {
                     let mut sent = 0;
                     let mut buf = vec![0u8; crate::limits::RELAY_READ_BYTES];
                     while let Ok(n @ 1..) = from_prover.read(&mut buf).await {
-                        if (sent..sent + n).contains(&at) {
-                            buf[at - sent] ^= 1;
+                        for flipped in at.clone() {
+                            if (sent..sent + n).contains(&flipped) {
+                                buf[flipped - sent] ^= 1;
+                            }
                         }
                         sent += n;
                         if to_notary.write_all(&buf[..n]).await.is_err() {
@@ -1678,8 +1682,12 @@ mod tests {
         /// error is not in it.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_failed_setup_closes_the_websocket_with_a_named_reason() {
-            // Past the opening messages; setup must fail for the test to pass.
-            const INSIDE_SETUP: usize = 600_000;
+            // The verifier drops about half the rows of an OT extension, each by a
+            // secret bit, so a flip in one row alone may go unseen. These hit 20
+            // rows of 512 bytes, all inside setup's largest message.
+            const FIRST: usize = 600_000;
+            const ROW: usize = 512;
+            const ROWS: usize = 20;
             let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
             let prover_config = ProverConfig::builder(SERVER_DOMAIN)
                 .mode(ProverMode::Proxy)
@@ -1692,7 +1700,9 @@ mod tests {
 
             let (browser_io, mut pump) = browser(notary_addr, Tier::Internal).await;
             let mut prover = SdkProver::new(prover_config).unwrap();
-            let setup = prover.setup(corrupted(browser_io, INSIDE_SETUP).compat());
+            let setup = prover.setup(
+                corrupted(browser_io, (FIRST..FIRST + ROWS * ROW).step_by(ROW)).compat(),
+            );
             tokio::pin!(setup);
 
             let seen = tokio::time::timeout(Duration::from_secs(30), async {
