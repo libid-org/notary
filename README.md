@@ -63,7 +63,9 @@ On the public port:
 ProxyMode dials the target when the prover's first TLS bytes arrive, so a
 target the browser prepares slowly for sees no idle connection. A target that
 cannot be reached ends the session during the request: the WebSocket closes
-with code 1011 and a reason starting `UPSTREAM_CONNECT_FAILED`.
+with code 1011 and a reason starting `UPSTREAM_CONNECT_FAILED`. A session whose
+setup fails, because what the browser sent did not check out, closes with code
+1011 and the reason `SETUP_FAILED`; the log has the verifier's error.
 
 ## Configuration
 

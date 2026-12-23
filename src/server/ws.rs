@@ -477,6 +477,13 @@ impl NotaryState {
                     }));
                     Err(Error::UpstreamConnectFailed { authority, detail })
                 }
+                Err(error @ Error::SetupFailed { .. }) => {
+                    let _ = end_tx.send(SessionEnd::Aborted(CloseFrame {
+                        code: CloseCode::Error.into(),
+                        reason: SETUP_FAILED.into(),
+                    }));
+                    Err(error)
+                }
                 Err(error) => {
                     drop(end_tx);
                     Err(error)
@@ -594,8 +601,8 @@ impl NotaryState {
                 proxy_verifier
                     .accept()
                     .await
-                    .map_err(|e| Error::NotaryServer {
-                        detail: format!("verifier accept: {e}"),
+                    .map_err(|e| Error::SetupFailed {
+                        detail: e.to_string(),
                     })?;
             let run = verifier.run(server_io.compat());
             let relay = forward_upstream(proxy_io, &server_addr, Arc::clone(&cap));
@@ -792,6 +799,10 @@ async fn forward_upstream(
         .map_err(UpstreamEnd::Relay)?;
     Ok(())
 }
+
+/// The close reason of a session whose setup failed. The verifier's own error
+/// stays in the log.
+const SETUP_FAILED: &str = "SETUP_FAILED";
 
 /// A close-frame reason, `<CODE>: <authority>: <detail>`, cut to the
 /// 123 bytes a close frame carries, on a character boundary.
@@ -1628,6 +1639,78 @@ mod tests {
                     "an attestation was sent for a session without a target"
                 );
             }
+            notary_task.abort();
+            drop(session_slot);
+        }
+
+        /// `browser_io` with one bit flipped in byte `at` of what the prover
+        /// sends, as a prover that computes a wrong value would send it.
+        fn corrupted(browser_io: DuplexStream, at: usize) -> DuplexStream {
+            let (prover_io, corrupting_io) =
+                tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
+            tokio::spawn(async move {
+                let (mut from_prover, mut to_prover) = tokio::io::split(corrupting_io);
+                let (mut from_notary, mut to_notary) = tokio::io::split(browser_io);
+                let upstream = async {
+                    let mut sent = 0;
+                    let mut buf = vec![0u8; crate::limits::RELAY_READ_BYTES];
+                    while let Ok(n @ 1..) = from_prover.read(&mut buf).await {
+                        if (sent..sent + n).contains(&at) {
+                            buf[at - sent] ^= 1;
+                        }
+                        sent += n;
+                        if to_notary.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let downstream = async {
+                    let _ = tokio::io::copy(&mut from_notary, &mut to_prover).await;
+                    let _ = to_prover.shutdown().await;
+                };
+                tokio::join!(upstream, downstream);
+            });
+            prover_io
+        }
+
+        /// A setup the verifier refuses ends with code 1011 and a fixed reason,
+        /// so the browser can tell it from a lost connection. The verifier's
+        /// error is not in it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_failed_setup_closes_the_websocket_with_a_named_reason() {
+            // Past the opening messages; setup must fail for the test to pass.
+            const INSIDE_SETUP: usize = 600_000;
+            let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
+            let prover_config = ProverConfig::builder(SERVER_DOMAIN)
+                .mode(ProverMode::Proxy)
+                .root_certs(vec![CA_CERT_DER.to_vec()])
+                .build()
+                .unwrap();
+            let mut state = NotaryState::for_tests(test_signer().await);
+            state.proxy_root_store = Arc::new(prover_config.root_store.clone());
+            let (notary_addr, notary_task) = serve(state).await;
+
+            let (browser_io, mut pump) = browser(notary_addr, Tier::Internal).await;
+            let mut prover = SdkProver::new(prover_config).unwrap();
+            let setup = prover.setup(corrupted(browser_io, INSIDE_SETUP).compat());
+            tokio::pin!(setup);
+
+            let seen = tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    outcome = &mut setup => {
+                        assert!(outcome.is_err(), "a corrupted setup must not succeed");
+                        pump.await.unwrap()
+                    }
+                    seen = &mut pump => seen.unwrap(),
+                }
+            })
+            .await
+            .expect("the notary neither failed the setup nor closed the WebSocket");
+            assert_eq!(
+                seen.close,
+                Some((u16::from(CloseCode::Error), "SETUP_FAILED".to_string()))
+            );
+
             notary_task.abort();
             drop(session_slot);
         }
