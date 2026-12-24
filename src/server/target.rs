@@ -282,7 +282,9 @@ mod tests {
         let address = answering.local_addr().unwrap();
 
         let started = Instant::now();
-        let stream = tokio::time::timeout(2 * DIAL_TIMEOUT, dial_first([quiet, address]))
+        // A system gives up by itself too, after eight seconds or more.
+        let in_time = DIAL_TIMEOUT + Duration::from_secs(2);
+        let stream = tokio::time::timeout(in_time, dial_first([quiet, address]))
             .await
             .expect("the next address was not tried")
             .unwrap();
