@@ -61,9 +61,11 @@ On the public port:
 | `WS /internal/notarize-proxy` | The same session for our own services, no per-client limits, its own pool; `404` unless `--internal-proxy-route`, `403` behind a proxy header |
 
 ProxyMode dials the target when the prover's first TLS bytes arrive, so a
-target the browser prepares slowly for sees no idle connection. A target that
-cannot be reached ends the session during the request: the WebSocket closes
-with code 1011 and a reason starting `UPSTREAM_CONNECT_FAILED`.
+target the browser prepares slowly for sees no idle connection. The notary
+connects to public addresses only, and gives each address of the target five
+seconds. A target that cannot be reached ends the session during the request:
+the WebSocket closes with code 1011 and the reason `UPSTREAM_CONNECT_FAILED`,
+and the log has the cause.
 
 ## Configuration
 
