@@ -98,6 +98,7 @@ mod accounting;
 mod attestation;
 mod mpc;
 mod routes;
+mod target;
 mod ws;
 
 use routes::router;
@@ -229,9 +230,8 @@ struct NotaryState {
     /// Bytes one ProxyMode session may relay, both directions combined.
     proxy_max_bytes: usize,
     proxy_root_store: Arc<tlsn::webpki::RootCertStore>,
-    /// `None` connects to the TLS-authenticated server name on port 443;
-    /// The upstream override `run_with` was given; `None` dials
-    /// `<server name>:443`.
+    /// The upstream override `run_with` was given; `None` dials the public
+    /// addresses of `<server name>:443`.
     proxy_server_addr: Option<SocketAddr>,
     /// MPC-TLS slots: a prover that finds none waits for one. Closed on
     /// shutdown, so the queue drains with an error instead of hanging.
