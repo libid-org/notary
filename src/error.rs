@@ -28,7 +28,7 @@ pub enum Error {
     UpstreamConnectFailed {
         /// The server name the browser asked for.
         authority: String,
-        /// The connect error, as the operating system put it.
+        /// Why, for the log; the browser is not told it.
         detail: String,
     },
     /// The session's setup with the browser failed before anything was relayed:

@@ -64,6 +64,10 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use super::{
     accounting::Accounting,
     attestation::attestation_frame,
+    target::{
+        DialError,
+        Target,
+    },
     NotaryState,
     Tier,
 };
@@ -465,17 +469,12 @@ impl NotaryState {
                         limit,
                     })
                 }
-                Err(Error::UpstreamConnectFailed { authority, detail }) => {
+                Err(error @ Error::UpstreamConnectFailed { .. }) => {
                     let _ = end_tx.send(SessionEnd::Aborted(CloseFrame {
                         code: CloseCode::Error.into(),
-                        reason: close_reason(
-                            "UPSTREAM_CONNECT_FAILED",
-                            &authority,
-                            &detail,
-                        )
-                        .into(),
+                        reason: UPSTREAM_CONNECT_FAILED.into(),
                     }));
-                    Err(Error::UpstreamConnectFailed { authority, detail })
+                    Err(error)
                 }
                 Err(error @ Error::SetupFailed { .. }) => {
                     let _ = end_tx.send(SessionEnd::Aborted(CloseFrame {
@@ -585,10 +584,10 @@ impl NotaryState {
 
             let server_name_str =
                 proxy_verifier.config().server_name().as_str().to_string();
-            let server_addr = self
+            let target = self
                 .proxy_server_addr
-                .map(|addr| addr.to_string())
-                .unwrap_or_else(|| format!("{server_name_str}:443"));
+                .map(Target::Override)
+                .unwrap_or_else(|| Target::Named(format!("{server_name_str}:443")));
             let (server_io, proxy_io) = tokio::io::duplex(RELAY_PIPE_BYTES);
 
             // The relay is the only unbounded thing in ProxyMode: tlsn buffers
@@ -605,7 +604,7 @@ impl NotaryState {
                         detail: e.to_string(),
                     })?;
             let run = verifier.run(server_io.compat());
-            let relay = forward_upstream(proxy_io, &server_addr, Arc::clone(&cap));
+            let relay = forward_upstream(proxy_io, &target, Arc::clone(&cap));
             tokio::pin!(run);
             tokio::pin!(relay);
             let run_error = |e: tlsn::Error| Error::NotaryServer {
@@ -771,7 +770,7 @@ impl NotaryState {
 #[derive(Debug)]
 enum UpstreamEnd {
     ProverLeft,
-    Connect(std::io::Error),
+    Connect(DialError),
     Relay(std::io::Error),
 }
 
@@ -780,7 +779,7 @@ enum UpstreamEnd {
 /// while the prover prepares.
 async fn forward_upstream(
     socket: tokio::io::DuplexStream,
-    server_addr: &str,
+    target: &Target,
     cap: Arc<DataCap>,
 ) -> std::result::Result<(), UpstreamEnd> {
     let mut socket = tokio::io::BufReader::new(socket);
@@ -789,10 +788,8 @@ async fn forward_upstream(
         Ok(_) => {}
         Err(error) => return Err(UpstreamEnd::Relay(error)),
     }
-    tracing::info!(%server_addr, "ProxyMode: connecting");
-    let server = tokio::net::TcpStream::connect(server_addr)
-        .await
-        .map_err(UpstreamEnd::Connect)?;
+    tracing::info!(%target, "ProxyMode: connecting");
+    let server = target.dial().await.map_err(UpstreamEnd::Connect)?;
     let mut server = CappedIo::new(server, cap);
     tokio::io::copy_bidirectional(&mut socket, &mut server)
         .await
@@ -804,13 +801,9 @@ async fn forward_upstream(
 /// stays in the log.
 const SETUP_FAILED: &str = "SETUP_FAILED";
 
-/// A close-frame reason, `<CODE>: <authority>: <detail>`, cut to the
-/// 123 bytes a close frame carries, on a character boundary.
-fn close_reason(code: &str, authority: &str, detail: &str) -> String {
-    let mut reason = format!("{code}: {authority}: {detail}");
-    reason.truncate(reason.floor_char_boundary(123));
-    reason
-}
+/// The close reason of a session whose target could not be connected to. It is
+/// the same for every cause; the log has the cause.
+const UPSTREAM_CONNECT_FAILED: &str = "UPSTREAM_CONNECT_FAILED";
 
 /// How a ProxyMode WebSocket ends once the session is over: with the
 /// attestation and a clean close, or with a close frame that says why there is
@@ -1093,19 +1086,21 @@ mod tests {
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
+        let target = super::Target::Override(listener.local_addr().unwrap());
         let cap = super::DataCap::new(1024);
         let (mut prover, relay) = tokio::io::duplex(32);
         let count = Arc::clone(&cap);
         let pump =
             tokio::spawn(
-                async move { super::forward_upstream(relay, &address, count).await },
+                async move { super::forward_upstream(relay, &target, count).await },
             );
         assert!(
             tokio::time::timeout(Duration::from_secs(60), listener.accept())
                 .await
                 .is_err()
         );
+        // The clock runs from here: a paused one skips to the dial's timeout.
+        tokio::time::resume();
         prover.write_all(b"TLS").await.unwrap();
         let (mut target, _) = listener.accept().await.unwrap();
         let mut bytes = [0; 3];
@@ -1129,7 +1124,7 @@ mod tests {
         drop(prover);
         let error = super::forward_upstream(
             relay,
-            &listener.local_addr().unwrap().to_string(),
+            &super::Target::Override(listener.local_addr().unwrap()),
             super::DataCap::new(1024),
         )
         .await
@@ -1622,14 +1617,9 @@ mod tests {
             .await
             .expect("the notary neither failed the request nor closed the WebSocket");
             let (code, reason) = seen.close.expect("closed without a close frame");
-            assert_eq!(code, u16::from(CloseCode::Error), "reason: {reason}");
-            assert!(
-                reason.starts_with("UPSTREAM_CONNECT_FAILED: "),
-                "reason: {reason}"
-            );
-            assert!(
-                reason.len() <= 123,
-                "reason over the close-frame budget: {reason}"
+            assert_eq!(
+                (code, reason.as_str()),
+                (u16::from(CloseCode::Error), "UPSTREAM_CONNECT_FAILED")
             );
             for frame in &seen.binary {
                 let attested = frame.len() >= 4
