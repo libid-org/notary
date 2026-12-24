@@ -461,7 +461,11 @@ pub async fn run_with(
                                     drop(in_flight);
                                 });
                             }
-                            Err(e) => tracing::error!(error = %e, "TCP accept failed"),
+                            Err(error) if is_peer_error(&error) => {}
+                            Err(error) => {
+                                tracing::error!(%error, "TCP accept failed");
+                                tokio::time::sleep(ACCEPT_RETRY).await;
+                            }
                         }
                     }
                     // Any change is at least Draining: stop accepting.
@@ -516,7 +520,7 @@ pub async fn run_with(
     })
 }
 
-/// How long the accept loop waits after an accept fails for a reason that
+/// How long an accept loop waits after an accept fails for a reason that
 /// is the host's, such as running out of file descriptors, before it tries
 /// again.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);

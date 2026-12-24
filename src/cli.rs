@@ -11,7 +11,7 @@ use crate::{
     NotaryServerConfig,
 };
 
-/// Log to stderr, filtered by `RUST_LOG`, `info` by default.
+/// Log to stdout, filtered by `RUST_LOG`, `info` by default.
 pub fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
