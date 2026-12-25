@@ -3617,9 +3617,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libid-crypto"
-version = "0.9.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0391aa8fe78e02be6b8a68828c079c4dc1018263297ecc7065b7b56f07100c16"
+checksum = "1abc590c8b067e26290cf889a80683086a8b0091894288fd501836be40e2e059"
 dependencies = [
  "hex",
  "k256",
@@ -3636,9 +3636,9 @@ checksum = "5f714719f6dfceaee491304487cbeb92c4b95c7a03fdd3135fe4872c5b2e770f"
 
 [[package]]
 name = "libid-signer"
-version = "0.9.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2da0925649265090571ab0a88b2ef5f4ca2da1f55e23b25a6175e0f5adbf69c"
+checksum = "7792d4db65163982baeefe327983bb3b7934d954af726a2b1bc23bb6dc453f3b"
 dependencies = [
  "alloy",
  "aws-config",
@@ -3649,8 +3649,8 @@ dependencies = [
 
 [[package]]
 name = "libid-tlsn"
-version = "0.9.0"
-source = "git+https://github.com/libid-org/libID-rs?tag=v0.9.0#afaadb7ecd1634bc8023f43c7a3a5ec654c6d4a1"
+version = "0.11.1"
+source = "git+https://github.com/libid-org/libID-rs?tag=v0.11.1#310678043e0ad39b9bb62e808f30633cce01ce64"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -3666,9 +3666,9 @@ dependencies = [
 
 [[package]]
 name = "libid-transcript"
-version = "0.9.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db5c78f7a5d12246b7970a85123da430c251d4f31ec8ec4b5ffb99c64504a58d"
+checksum = "b91a1d1b49cd8b14ec1172d007752332e2a50e11975305d174ae9a4c0b2e96ee"
 dependencies = [
  "bincode 2.0.1",
  "httparse",
