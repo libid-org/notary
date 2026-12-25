@@ -605,8 +605,14 @@ mod tests {
                     .fetch_one(&store.pool)
                     .await?;
             assert_eq!(default, "repeatable read", "the new default did not take");
-            let leases = leases_granted_to_twenty_racers(store.clone()).await?;
-            let counts = counts_granted_to_twenty_racers(store).await?;
+            let named =
+                |what| move |StoreError(why)| StoreError(format!("{what}: {why}"));
+            let leases = leases_granted_to_twenty_racers(store.clone())
+                .await
+                .map_err(named("leases"))?;
+            let counts = counts_granted_to_twenty_racers(store)
+                .await
+                .map_err(named("counts"))?;
             Ok::<_, StoreError>((leases, counts))
         })
         .await;
