@@ -3629,6 +3629,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "libid-limits"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2a5fe72d25aa0f68663acd87e7a501102d3b6f8770066a5dab15d313a12629b"
+dependencies = [
+ "bytesize",
+ "forwarded-header-value",
+ "http 1.5.0",
+ "humantime",
+ "ipnet",
+]
+
+[[package]]
 name = "libid-profiles"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4188,17 +4201,15 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "bytesize",
  "clap",
- "forwarded-header-value",
  "futures-util",
  "hex",
- "humantime",
  "hyper",
  "hyper-util",
  "ipnet",
  "libc",
  "libid-crypto",
+ "libid-limits",
  "libid-signer",
  "libid-tlsn",
  "libid-transcript",

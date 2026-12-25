@@ -42,6 +42,10 @@ use futures_util::{
     SinkExt,
     StreamExt,
 };
+use libid_limits::{
+    client_ip::PROXIED_BY,
+    ClientKey,
+};
 use libid_tlsn::AbortOnDrop;
 use libid_transcript::AttestationWire;
 use tlsn::{
@@ -72,10 +76,6 @@ use super::{
     Tier,
 };
 use crate::{
-    client_ip::{
-        ClientKey,
-        PROXIED_BY,
-    },
     error::{
         Error,
         Result,

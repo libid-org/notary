@@ -1,5 +1,4 @@
--- The window $3 seconds long that the database's now() falls in: fixed
--- windows, so every replica computes the same key.
+-- The window $3 seconds long that started at $4, in Unix seconds.
 SELECT units FROM notary_windows
 WHERE client_key = $1 AND dimension = $2 AND window_secs = $3
-  AND window_start = to_timestamp(floor(extract(epoch FROM now()) / $3) * $3)
+  AND window_start = to_timestamp($4::bigint)
