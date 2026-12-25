@@ -344,7 +344,7 @@ pub async fn run_with(
                 detail: e.to_string(),
             })?;
 
-    // SIGNING_KEY accepts `kms:<key-id-or-alias>` or a hex key.
+    // SIGNING_KEY is a hex key, or a KMS key id, `alias/<name>` or ARN.
     let signer = SignerSource::from_spec(&config.signing_key)?
         .build_managed(None)
         .await?;
