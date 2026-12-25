@@ -1,7 +1,8 @@
 //! The shared store: every replica's counts in one Postgres.
 //!
 //! Every comparison, and every window's start, uses the database's clock:
-//! the windows are `WindowLimits::at` the database's `now()`.
+//! the windows are `WindowLimits::at` it, and a call that waited for a
+//! client's lock goes by the time at which it got the lock.
 //! Pods disagree about the time by whatever their clocks drift; one clock
 //! means one answer, and a lease's expiry means the same thing to the pod
 //! that took it and the pod that sweeps it.
@@ -203,16 +204,24 @@ impl PostgresStore {
 }
 
 /// Serialise every read-then-write for `client` across all replicas, for
-/// the rest of this transaction.
+/// the rest of this transaction. Answers the database's clock, in Unix
+/// seconds, once the lock is held: a read of its own would keep the next
+/// call waiting for one more round trip.
 async fn lock_client(
     tx: &mut Transaction<'_, Postgres>,
     client: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(LOCK_CLIENT)
+) -> Result<u64, StoreError> {
+    let now = sqlx::query_scalar(LOCK_CLIENT)
         .bind(client)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
-    Ok(())
+    unix_secs(now)
+}
+
+/// The database's clock as [`WindowLimits::at`] takes it.
+fn unix_secs(now: i64) -> Result<u64, StoreError> {
+    u64::try_from(now)
+        .map_err(|_| StoreError(format!("the database's clock reads {now}s")))
 }
 
 /// `units` as the column type; a count past `i64` is not a count anyone set.
@@ -221,16 +230,13 @@ fn as_db_units(units: u64) -> Result<i64, StoreError> {
         .map_err(|_| StoreError(format!("{units} units do not fit a bigint")))
 }
 
-/// The windows of `limits` at the database's `now()`. Inside a transaction
-/// that is the transaction's start, the same for every statement in it.
+/// The windows of `limits` at the database's clock.
 async fn windows<'e, E>(exec: E, limits: &WindowLimits) -> Result<Vec<Window>, StoreError>
 where
     E: Executor<'e, Database = Postgres>,
 {
-    let now: i64 = sqlx::query_scalar(NOW_SECS).fetch_one(exec).await?;
-    let now = u64::try_from(now)
-        .map_err(|_| StoreError(format!("the database's clock reads {now}s")))?;
-    Ok(limits.at(now))
+    let now = sqlx::query_scalar(NOW_SECS).fetch_one(exec).await?;
+    Ok(limits.at(unix_secs(now)?))
 }
 
 /// What `client` has used of `dimension` in `window`; nothing, if no row yet.
@@ -324,8 +330,7 @@ impl LimitStore for PostgresStore {
         }
         let client = client.to_string();
         let mut tx = self.begin().await?;
-        lock_client(&mut tx, &client).await?;
-        let windows = windows(&mut *tx, limits).await?;
+        let windows = limits.at(lock_client(&mut tx, &client).await?);
         for w in &windows {
             let used = used(&mut *tx, &client, dimension, w).await?;
             if !w.fits(used, units) {
