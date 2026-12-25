@@ -51,7 +51,7 @@ pub struct NotaryServerConfig {
     pub internal_proxy_route: bool,
 
     /// Notary signing key: a hex-encoded secp256k1 private key, or
-    /// `kms:<key-id-or-alias>` for an AWS KMS key.
+    /// an AWS KMS key id, `alias/<name>` or ARN.
     #[arg(long, env = "SIGNING_KEY")]
     pub signing_key: String,
 

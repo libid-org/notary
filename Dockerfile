@@ -38,7 +38,7 @@ RUN cargo build --locked --release
 # === Runtime ===
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-# ca-certificates: outbound TLS to AWS KMS when SIGNING_KEY is `kms:<id>`.
+# ca-certificates: outbound TLS to AWS KMS when SIGNING_KEY names a KMS key.
 # netcat: the HEALTHCHECK's HTTP client. The image has no curl or wget, and
 # none is added for a one-line probe; nc speaks enough HTTP/1.0 to GET
 # /healthcheck and read the status line.
