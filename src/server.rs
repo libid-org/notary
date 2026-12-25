@@ -98,6 +98,7 @@ mod accounting;
 mod attestation;
 mod mpc;
 mod routes;
+mod target;
 mod ws;
 
 use routes::router;
@@ -229,9 +230,8 @@ struct NotaryState {
     /// Bytes one ProxyMode session may relay, both directions combined.
     proxy_max_bytes: usize,
     proxy_root_store: Arc<tlsn::webpki::RootCertStore>,
-    /// `None` connects to the TLS-authenticated server name on port 443;
-    /// The upstream override `run_with` was given; `None` dials
-    /// `<server name>:443`.
+    /// The upstream override `run_with` was given; `None` dials the public
+    /// addresses of `<server name>:443`.
     proxy_server_addr: Option<SocketAddr>,
     /// MPC-TLS slots: a prover that finds none waits for one. Closed on
     /// shutdown, so the queue drains with an error instead of hanging.
@@ -344,7 +344,7 @@ pub async fn run_with(
                 detail: e.to_string(),
             })?;
 
-    // SIGNING_KEY accepts `kms:<key-id-or-alias>` or a hex key.
+    // SIGNING_KEY is a hex key, or a KMS key id, `alias/<name>` or ARN.
     let signer = SignerSource::from_spec(&config.signing_key)?
         .build_managed(None)
         .await?;
@@ -461,7 +461,11 @@ pub async fn run_with(
                                     drop(in_flight);
                                 });
                             }
-                            Err(e) => tracing::error!(error = %e, "TCP accept failed"),
+                            Err(error) if is_peer_error(&error) => {}
+                            Err(error) => {
+                                tracing::error!(%error, "TCP accept failed");
+                                tokio::time::sleep(ACCEPT_RETRY).await;
+                            }
                         }
                     }
                     // Any change is at least Draining: stop accepting.
@@ -516,7 +520,7 @@ pub async fn run_with(
     })
 }
 
-/// How long the accept loop waits after an accept fails for a reason that
+/// How long an accept loop waits after an accept fails for a reason that
 /// is the host's, such as running out of file descriptors, before it tries
 /// again.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);

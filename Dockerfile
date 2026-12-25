@@ -1,9 +1,13 @@
 # Production image for the libID notary.
 #
+# Both base images are pinned by the digest of their multi-platform index, so
+# the pin covers every architecture and a build reads the same bytes until
+# Dependabot moves the digest.
+#
 # Pin the builder to bookworm so its glibc matches the bookworm-slim runtime
 # stage below. A bare `-slim` tag floats to newer Debian (trixie), producing
 # binaries that need GLIBC_2.38+ and fail on bookworm (glibc 2.36) at runtime.
-FROM rust:1.97-slim-bookworm AS builder
+FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS builder
 
 # git: the libid-rs and tlsn dependencies are git sources. Nothing else is
 # needed — the TLS stack is rustls (aws-lc-sys/ring), so there is no openssl-sys
@@ -32,9 +36,9 @@ COPY migrations/ migrations/
 RUN cargo build --locked --release
 
 # === Runtime ===
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-# ca-certificates: outbound TLS to AWS KMS when SIGNING_KEY is `kms:<id>`.
+# ca-certificates: outbound TLS to AWS KMS when SIGNING_KEY names a KMS key.
 # netcat: the HEALTHCHECK's HTTP client. The image has no curl or wget, and
 # none is added for a one-line probe; nc speaks enough HTTP/1.0 to GET
 # /healthcheck and read the status line.

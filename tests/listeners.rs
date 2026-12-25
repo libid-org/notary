@@ -43,6 +43,9 @@ use tokio_tungstenite::{
 /// anvil #0 — public test key.
 const TEST_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
+/// The real binary.
+const NOTARY: &str = env!("CARGO_BIN_EXE_notary");
+
 type Socket = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
 >;
@@ -393,9 +396,14 @@ impl Ports {
 /// up to [`common::TRIES`] times; an exit for any other reason fails the
 /// test with the process's stderr.
 async fn spawn_notary() -> (Spawned, Ports) {
+    spawn_by(|| Command::new(NOTARY)).await
+}
+
+/// [`spawn_notary`], with `command` to start the binary.
+async fn spawn_by(command: impl Fn() -> Command) -> (Spawned, Ports) {
     for _ in 0..common::TRIES {
         let ports = Ports::free().await;
-        let mut notary = spawn_on(&ports);
+        let mut notary = spawn_on(&ports, command());
         match until_up(&mut notary, ports.public).await {
             Ok(()) => return (notary, ports),
             Err(stderr) if common::is_addr_in_use(&stderr) => continue,
@@ -409,8 +417,8 @@ async fn spawn_notary() -> (Spawned, Ports) {
 
 /// The real binary, on `ports`, with the memory store and the internal
 /// route, its stderr kept.
-fn spawn_on(ports: &Ports) -> Spawned {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_notary"))
+fn spawn_on(ports: &Ports, mut command: Command) -> Spawned {
+    let mut child = command
         .args([
             "--host",
             "127.0.0.1",
@@ -639,6 +647,35 @@ async fn a_second_sigterm_exits_zero_without_waiting() {
         !holds(&mut holder, Duration::from_secs(2)).await,
         "the session outlived the process"
     );
+}
+
+/// Out of file descriptors, the MPC listener tries again once a second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_accept_is_tried_again_after_a_pause() {
+    const FILES: usize = 64;
+    let (mut notary, ports) = spawn_by(|| {
+        let mut shell = Command::new("sh");
+        shell.args([
+            "-c",
+            &format!("ulimit -n {FILES}; exec \"$0\" \"$@\" >&2"),
+            NOTARY,
+        ]);
+        shell
+    })
+    .await;
+    // The log goes to stdout; the shell sends it where stderr is collected.
+    let mut provers = Vec::new();
+    for _ in 0..FILES {
+        provers.push(
+            TcpStream::connect(("127.0.0.1", ports.mpc))
+                .await
+                .expect("MPC connect"),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let log = notary.stderr();
+    let failed = log.matches("TCP accept failed").count();
+    assert!((1..=4).contains(&failed), "{failed} failed accepts in 2.5s");
 }
 
 /// The spawned notary, killed if the test fails before it exits.

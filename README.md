@@ -61,9 +61,13 @@ On the public port:
 | `WS /internal/notarize-proxy` | The same session for our own services, no per-client limits, its own pool; `404` unless `--internal-proxy-route`, `403` behind a proxy header |
 
 ProxyMode dials the target when the prover's first TLS bytes arrive, so a
-target the browser prepares slowly for sees no idle connection. A target that
-cannot be reached ends the session during the request: the WebSocket closes
-with code 1011 and a reason starting `UPSTREAM_CONNECT_FAILED`.
+target the browser prepares slowly for sees no idle connection. The notary
+connects to public addresses only, and gives each address of the target five
+seconds. A target that cannot be reached ends the session during the request:
+the WebSocket closes with code 1011 and the reason `UPSTREAM_CONNECT_FAILED`,
+and the log has the cause. A session whose setup fails, because what the browser
+sent did not check out, closes with code 1011 and the reason `SETUP_FAILED`; the
+log has the verifier's error.
 
 ## Configuration
 
@@ -75,7 +79,7 @@ Flags or environment variables:
 | `--port` | `NOTARY_PORT` | off unless set | Internal MPC-TLS wire port; conventionally `7047`, `0` binds an ephemeral port |
 | `--ws-port` | `NOTARY_WS_PORT` | `7048` | Public HTTP/WS port (`0` disables) |
 | `--internal-proxy-route` | `NOTARY_INTERNAL_PROXY_ROUTE` | off unless set | Mount `WS /internal/notarize-proxy` on the public port. `true`/`false` |
-| `--signing-key` | `SIGNING_KEY` | — | Hex secp256k1 key, or `kms:<key-id-or-alias>` for AWS KMS; with KMS the private material never enters the process |
+| `--signing-key` | `SIGNING_KEY` | — | Hex secp256k1 key, or an AWS KMS key id, `alias/<name>` or ARN; with KMS the private material never enters the process |
 | `--max-sessions` | `NOTARY_MAX_SESSIONS` | `1024` | Concurrent ProxyMode sessions on the public port; past it the upgrade is refused with 503 |
 | `--internal-max-sessions` | `NOTARY_INTERNAL_MAX_SESSIONS` | `1024` | Concurrent ProxyMode sessions on the internal route; its own pool |
 | `--proxy-max-bytes` | `NOTARY_PROXY_MAX_BYTES` | `10000000` | Bytes one ProxyMode session may relay, both directions; crossing it aborts the session with close code 1008, nothing attested |
@@ -161,7 +165,7 @@ docker run --rm \
   -p 7048:7048 \
   -e NOTARY_HOST=0.0.0.0 \
   -e NOTARY_LIMITS_STORE=memory \
-  -e SIGNING_KEY=<hex-or-kms:…> \
+  -e SIGNING_KEY=<hex-or-kms-key> \
   ghcr.io/libid-org/notary:latest
 ```
 

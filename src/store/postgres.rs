@@ -18,11 +18,14 @@
 //! taken before the lock was granted, and two racers would both see room.
 //!
 //! Every connection carries a lock, statement and idle-in-transaction
-//! timeout. Without them a lock held elsewhere, or a database that stops
-//! answering, parks a call forever; five such calls pin the whole pool and
-//! every other client is refused for as long as the stall lasts.
+//! timeout, so a lock held elsewhere or a slow statement fails one call and
+//! frees its connection. The database keeps those; a database that falls
+//! silent keeps none, so the notary bounds each call and each connection's
+//! return to the pool by [`ANSWER_TIMEOUT`] on its own clock.
 
 use std::{
+    future::Future,
+    io,
     str::FromStr,
     time::Duration,
 };
@@ -62,6 +65,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// this is refused rather than queued behind a stalled database.
 const MAX_CONNECTIONS: u32 = 5;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a call, and a connection on its way back to the pool, waits for
+/// the database.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Set on every connection, in milliseconds. A call that waits longer than
 /// this for a client's lock, for a statement, or between statements of its
@@ -161,8 +168,32 @@ impl PostgresStore {
         let pool = PgPoolOptions::new()
             .max_connections(MAX_CONNECTIONS)
             .acquire_timeout(ACQUIRE_TIMEOUT)
+            // sqlx asks a returned connection for a sign of life and waits as
+            // long as it takes. Asked here first, a silent one is closed.
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    tokio::time::timeout(ANSWER_TIMEOUT, conn.ping())
+                        .await
+                        .map_err(io::Error::from)??;
+                    Ok(true)
+                })
+            })
             .connect_lazy_with(base.options(SESSION_OPTIONS));
         Ok(Self { pool, description })
+    }
+
+    /// What `call` answers, or an error once it took [`ANSWER_TIMEOUT`].
+    pub(super) async fn in_time<T>(
+        call: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        tokio::time::timeout(ANSWER_TIMEOUT, call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(StoreError(format!(
+                    "no answer within {}s",
+                    ANSWER_TIMEOUT.as_secs()
+                )))
+            })
     }
 
     /// A pooled transaction at the isolation this module is written for.
@@ -373,10 +404,19 @@ impl LimitStore for PostgresStore {
 mod tests {
     use std::sync::Arc;
 
+    use tokio::net::{
+        TcpListener,
+        TcpStream,
+    };
+
     use super::*;
-    use crate::store::tests::{
-        conformance,
-        fresh_client,
+    use crate::store::{
+        tests::{
+            conformance,
+            fresh_client,
+        },
+        LimitsStoreSpec,
+        Store,
     };
 
     /// `NOTARY_TEST_DATABASE_URL`, or `None` with a note: a checkout
@@ -669,5 +709,110 @@ mod tests {
             assert!(msg.contains(&format!("postgres ({shown})")), "{msg}");
             assert!(!msg.contains("hunter2"), "{msg}");
         }
+    }
+
+    /// A line to the test database that can fall silent, as when the
+    /// database's machine is gone: its connections stay open and carry
+    /// nothing, for good. Those made once it speaks again work.
+    struct Line {
+        url: String,
+        silent: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl Line {
+        async fn open(url: &str) -> Self {
+            let mut url = url::Url::parse(url).unwrap();
+            let database = (
+                url.host_str().unwrap().to_owned(),
+                url.port().unwrap_or(5432),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let here = listener.local_addr().unwrap();
+            url.set_host(Some("127.0.0.1")).unwrap();
+            url.set_port(Some(here.port())).unwrap();
+            let (silent, heard) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                loop {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    let mut server = TcpStream::connect(&database).await.unwrap();
+                    let mut heard = heard.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                            _ = async { heard.wait_for(|silent| *silent).await.map(drop) } => {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    });
+                }
+            });
+            Self {
+                url: url.into(),
+                silent,
+            }
+        }
+    }
+
+    /// Five calls hold the whole pool when the database falls silent. Each
+    /// fails in time, and once the database answers again so does the pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_silent_database_fails_its_calls_and_frees_the_pool(
+    ) -> Result<(), StoreError> {
+        const LEASE: Duration = Duration::from_secs(60);
+        let Some(url) = url() else {
+            return Ok(());
+        };
+        let line = Line::open(&url).await;
+        let spec = LimitsStoreSpec::Postgres(PostgresUrl::new(&line.url));
+        let store = Store::connect(&spec).await?;
+
+        // Another replica holds the client's lock, so all five wait inside it.
+        let client = fresh_client();
+        let mut holder = PgConnection::connect(&url).await?;
+        let mut held = holder.begin().await?;
+        lock_client(&mut held, &client.to_string()).await?;
+        let calls: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move { store.try_lease(&client, 1, LEASE).await })
+            })
+            .collect();
+        // Nothing announces a wait for a lock, and it lasts a second at most.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks AS waiting JOIN pg_locks AS held \
+                     USING (locktype, database, classid, objid, objsubid) \
+                     WHERE held.pid = pg_backend_pid() AND held.granted \
+                     AND locktype = 'advisory' AND NOT waiting.granted",
+                )
+                .fetch_one(&mut *held)
+                .await?;
+                if waiting == i64::from(MAX_CONNECTIONS) {
+                    return Ok::<_, StoreError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("five calls wait for the lock at once")?;
+        line.silent.send_replace(true);
+        held.commit().await?;
+
+        for call in calls {
+            let answer = tokio::time::timeout(2 * ANSWER_TIMEOUT, call)
+                .await
+                .expect("a call outlived a silent database")
+                .expect("the call ran");
+            assert!(answer.is_err(), "{answer:?}");
+        }
+
+        line.silent.send_replace(false);
+        tokio::time::timeout(3 * ANSWER_TIMEOUT, async {
+            while store.try_lease(&fresh_client(), 1, LEASE).await.is_err() {}
+        })
+        .await
+        .expect("the pool did not recover");
+        Ok(())
     }
 }

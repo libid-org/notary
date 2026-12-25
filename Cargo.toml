@@ -1,6 +1,6 @@
 [package]
 name = "notary"
-version = "0.7.0"
+version = "0.7.2"
 edition = "2021"
 # The real floor, inherited from libid-rs (and the original monorepo before it):
 #   * TLSNotary's `mpz` graph declares Rust 1.95;
@@ -39,19 +39,18 @@ e2e = []
 
 [dependencies]
 # ── libid-rs shared crates ──────────────────────────────────────────────────
-# libid-tlsn is git-only (upstream tlsn is not on crates.io); the others come
-# from crates.io at the same release, except libid-limits: it uses no other
-# libID crate, so its version is its own. libid-tlsn exposes libid-transcript
+# libid-tlsn is git-only (upstream tlsn is not on crates.io); the other four
+# come from crates.io at the same release. libid-tlsn exposes libid-transcript
 # types, so the `[patch]` below points its libid-transcript at the crates.io
 # copy: one copy of every type in the graph. The upstream `tlsn` git tag is
 # pinned by libid-tlsn and arrives the same way; the direct `tlsn` entry below
 # MUST name the same tag.
-libid-crypto = "0.9"
+libid-crypto = "0.11.1"
 # Per-client window limits and the client-IP reader, shared with the relayer.
-libid-limits = "0.10"
-libid-signer = "0.9"
-libid-tlsn = { git = "https://github.com/libid-org/libID-rs", tag = "v0.9.0" }
-libid-transcript = "0.9"
+libid-limits = "0.11.1"
+libid-signer = "0.11.1"
+libid-tlsn = { git = "https://github.com/libid-org/libID-rs", tag = "v0.11.1" }
+libid-transcript = "0.11.1"
 
 # TLSNotary release v0.1.0-beta.1, commit 40a0695. The pin MUST equal
 # libid-tlsn's (same source → cargo unifies to one copy; a divergent pin would
@@ -93,6 +92,7 @@ tower-http = { version = "0.7", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tungstenite = { version = "0.29", default-features = false }
+ipnet = "2"
 url = "2"
 
 [dev-dependencies]
@@ -116,4 +116,4 @@ libc = "0.2"
 # libid-tlsn's dependency on libid-transcript resolves inside its git
 # workspace; this points it at the crates.io copy the notary names above.
 [patch."https://github.com/libid-org/libID-rs"]
-libid-transcript = "0.9"
+libid-transcript = "0.11.1"

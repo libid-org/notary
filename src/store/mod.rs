@@ -215,7 +215,9 @@ impl LimitStore for Store {
     ) -> Result<Option<LeaseId>, StoreError> {
         match self {
             Self::Memory(store) => store.try_lease(client, limit, ttl).await,
-            Self::Postgres(store) => store.try_lease(client, limit, ttl).await,
+            Self::Postgres(store) => {
+                PostgresStore::in_time(store.try_lease(client, limit, ttl)).await
+            }
             #[cfg(test)]
             Self::Fake(store) => store.try_lease(client, limit, ttl).await,
         }
@@ -223,7 +225,7 @@ impl LimitStore for Store {
     async fn release(&self, lease: &LeaseId) -> Result<(), StoreError> {
         match self {
             Self::Memory(store) => store.release(lease).await,
-            Self::Postgres(store) => store.release(lease).await,
+            Self::Postgres(store) => PostgresStore::in_time(store.release(lease)).await,
             #[cfg(test)]
             Self::Fake(store) => store.release(lease).await,
         }
@@ -237,7 +239,10 @@ impl LimitStore for Store {
     ) -> Result<bool, StoreError> {
         match self {
             Self::Memory(store) => store.count(client, dimension, units, limits).await,
-            Self::Postgres(store) => store.count(client, dimension, units, limits).await,
+            Self::Postgres(store) => {
+                PostgresStore::in_time(store.count(client, dimension, units, limits))
+                    .await
+            }
             #[cfg(test)]
             Self::Fake(store) => store.count(client, dimension, units, limits).await,
         }
@@ -254,7 +259,8 @@ impl LimitStore for Store {
                 store.would_fit(client, dimension, units, limits).await
             }
             Self::Postgres(store) => {
-                store.would_fit(client, dimension, units, limits).await
+                PostgresStore::in_time(store.would_fit(client, dimension, units, limits))
+                    .await
             }
             #[cfg(test)]
             Self::Fake(store) => store.would_fit(client, dimension, units, limits).await,
@@ -269,7 +275,10 @@ impl LimitStore for Store {
     ) -> Result<(), StoreError> {
         match self {
             Self::Memory(store) => store.charge(client, dimension, units, limits).await,
-            Self::Postgres(store) => store.charge(client, dimension, units, limits).await,
+            Self::Postgres(store) => {
+                PostgresStore::in_time(store.charge(client, dimension, units, limits))
+                    .await
+            }
             #[cfg(test)]
             Self::Fake(store) => store.charge(client, dimension, units, limits).await,
         }
@@ -277,7 +286,7 @@ impl LimitStore for Store {
     async fn sweep(&self) -> Result<u64, StoreError> {
         match self {
             Self::Memory(store) => store.sweep().await,
-            Self::Postgres(store) => store.sweep().await,
+            Self::Postgres(store) => PostgresStore::in_time(store.sweep()).await,
             #[cfg(test)]
             Self::Fake(store) => store.sweep().await,
         }
