@@ -658,6 +658,130 @@ mod tests {
         Ok(())
     }
 
+    /// `client`'s lock, held as another replica's transaction holds it.
+    struct Held {
+        tx: Transaction<'static, Postgres>,
+    }
+
+    impl Held {
+        /// Takes the lock in the first half of a second of the database's
+        /// clock: within `lock_timeout` there is time to wait for the next.
+        async fn take(
+            store: &PostgresStore,
+            client: &ClientKey,
+        ) -> Result<Self, StoreError> {
+            let mut tx = store.begin().await?;
+            sqlx::query(
+                "SELECT pg_sleep(CASE WHEN part < 0.5 THEN 0 ELSE 1 - part END) \
+                 FROM (SELECT extract(epoch FROM clock_timestamp()) % 1 AS part) AS clock",
+            )
+            .execute(&mut *tx)
+            .await?;
+            lock_client(&mut tx, &client.to_string()).await?;
+            Ok(Self { tx })
+        }
+
+        /// Lets go once a call waits for the lock and the database's clock
+        /// has reached its next second, and answers that second.
+        async fn release_in_the_next_second(mut self) -> Result<i64, StoreError> {
+            // Nothing announces a wait for a lock, and it lasts a second at most.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let waits: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT FROM pg_locks AS waiting JOIN pg_locks AS held \
+                         USING (locktype, database, classid, objid, objsubid) \
+                         WHERE held.pid = pg_backend_pid() AND held.granted \
+                         AND locktype = 'advisory' AND NOT waiting.granted)",
+                    )
+                    .fetch_one(&mut *self.tx)
+                    .await?;
+                    if waits {
+                        return Ok::<_, StoreError>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("a call waits for the lock")?;
+            sqlx::query("SELECT pg_sleep(1 - extract(epoch FROM clock_timestamp()) % 1)")
+                .execute(&mut *self.tx)
+                .await?;
+            let second = sqlx::query_scalar(
+                "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+            )
+            .fetch_one(&mut *self.tx)
+            .await?;
+            self.tx.commit().await?;
+            Ok(second)
+        }
+    }
+
+    /// A count that waited for its client's lock goes into the window that
+    /// runs once it holds the lock, not the one it began to wait in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_count_that_waited_is_counted_when_it_gets_the_lock(
+    ) -> Result<(), StoreError> {
+        let Some(store) = store().await?.map(Arc::new) else {
+            return Ok(());
+        };
+        let client = fresh_client();
+        let held = Held::take(&store, &client).await?;
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            async move {
+                let limits = "1/1s".parse::<WindowLimits>().unwrap();
+                store.count(&client, Dimension::Upgrades, 1, &limits).await
+            }
+        });
+        let released = held.release_in_the_next_second().await?;
+        assert!(waiting.await.expect("the call ran")?);
+        let start: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM window_start)::bigint \
+             FROM notary_windows WHERE client_key = $1",
+        )
+        .bind(client.to_string())
+        .fetch_one(&store.pool)
+        .await?;
+        assert!(start >= released, "{start} began before {released}");
+        Ok(())
+    }
+
+    /// A lease that ends while a call waits for the lock makes room for that
+    /// call, and the lease it gets lasts from then on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lease_that_ends_during_the_wait_makes_room() -> Result<(), StoreError> {
+        const LEASE: Duration = Duration::from_secs(60);
+        let Some(store) = store().await?.map(Arc::new) else {
+            return Ok(());
+        };
+        let client = fresh_client();
+        let mut held = Held::take(&store, &client).await?;
+        sqlx::query(
+            "INSERT INTO notary_leases (lease_id, client_key, expires_at) \
+             VALUES ($1, $2, date_trunc('second', clock_timestamp()) + interval '1 second')",
+        )
+        .bind(LeaseId::new().0)
+        .bind(client.to_string())
+        .execute(&mut *held.tx)
+        .await?;
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            async move { store.try_lease(&client, 1, LEASE).await }
+        });
+        let released = held.release_in_the_next_second().await?;
+        let lease = waiting.await.expect("the call ran")?.expect("room for one");
+        let ends: f64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM expires_at)::float8 \
+             FROM notary_leases WHERE lease_id = $1",
+        )
+        .bind(lease.0)
+        .fetch_one(&store.pool)
+        .await?;
+        let whole = released as f64 + LEASE.as_secs_f64();
+        assert!(ends >= whole, "{ends} is before {whole}");
+        Ok(())
+    }
+
     /// The sweep's window predicate is served by `notary_windows_ends_at`:
     /// with sequential scans priced out, the planner reaches for it, which
     /// it can only do if the expression is indexable and matches the index
