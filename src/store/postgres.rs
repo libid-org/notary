@@ -446,6 +446,20 @@ mod tests {
         }
     }
 
+    /// What `call` answers once it gets the client's lock. Its wait for one ends
+    /// with `lock_timeout`, which twenty racers on a busy machine can reach.
+    async fn once_locked<T, F>(mut call: impl FnMut() -> F) -> Result<T, StoreError>
+    where
+        F: Future<Output = Result<T, StoreError>>,
+    {
+        loop {
+            match call().await {
+                Err(StoreError(why)) if why.contains("due to lock timeout") => {}
+                answer => return answer,
+            }
+        }
+    }
+
     /// Twenty tasks ask for a lease at once, four allowed; how many got one.
     async fn leases_granted_to_twenty_racers(
         store: Arc<PostgresStore>,
@@ -455,7 +469,8 @@ mod tests {
             .map(|_| {
                 let store = store.clone();
                 tokio::spawn(async move {
-                    store.try_lease(&client, 4, Duration::from_secs(60)).await
+                    once_locked(|| store.try_lease(&client, 4, Duration::from_secs(60)))
+                        .await
                 })
             })
             .collect();
@@ -479,7 +494,8 @@ mod tests {
             .map(|_| {
                 let (store, limits) = (store.clone(), limits.clone());
                 tokio::spawn(async move {
-                    store.count(&client, Dimension::Upgrades, 1, &limits).await
+                    once_locked(|| store.count(&client, Dimension::Upgrades, 1, &limits))
+                        .await
                 })
             })
             .collect();
