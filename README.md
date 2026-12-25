@@ -65,7 +65,9 @@ target the browser prepares slowly for sees no idle connection. The notary
 connects to public addresses only, and gives each address of the target five
 seconds. A target that cannot be reached ends the session during the request:
 the WebSocket closes with code 1011 and the reason `UPSTREAM_CONNECT_FAILED`,
-and the log has the cause.
+and the log has the cause. A session whose setup fails, because what the browser
+sent did not check out, closes with code 1011 and the reason `SETUP_FAILED`; the
+log has the verifier's error.
 
 ## Configuration
 

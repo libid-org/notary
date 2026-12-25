@@ -31,6 +31,13 @@ pub enum Error {
         /// Why, for the log; the browser is not told it.
         detail: String,
     },
+    /// The session's setup with the browser failed before anything was relayed:
+    /// what the browser sent did not check out, or its connection was lost.
+    #[error("ProxyMode setup failed: {detail}")]
+    SetupFailed {
+        /// The verifier's error, for the log; the browser is not told it.
+        detail: String,
+    },
     /// The browser left after setup and before the session was established.
     #[error("ProxyMode browser left before the session was established")]
     ProverLeft,
