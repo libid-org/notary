@@ -37,6 +37,7 @@
 //! the circuit proves only what cannot be read from authenticated evidence.
 
 use std::{
+    future::Future,
     net::SocketAddr,
     pin::pin,
     sync::{
