@@ -713,6 +713,7 @@ impl Spawned {
     fn signal(&self, signal: libc::c_int) {
         let pid = libc::pid_t::try_from(self.child.id()).expect("a pid");
         // SAFETY: kill(2) on a pid this test spawned and still owns.
+        #[expect(unsafe_code, reason = "kill(2) has no safe form in std")]
         let rc = unsafe { libc::kill(pid, signal) };
         assert_eq!(rc, 0, "kill: {}", std::io::Error::last_os_error());
     }

@@ -32,6 +32,27 @@ required-features = ["e2e"]
 lto = "fat"
 codegen-units = 1
 
+[lints.clippy]
+absolute_paths = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+fn_params_excessive_bools = "deny"
+ignore_without_reason = "deny"
+implicit_clone = "deny"
+match_wild_err_arm = "deny"
+redundant_clone = "deny"
+todo = "deny"
+unimplemented = "deny"
+wildcard_imports = "deny"
+
+[lints.rust]
+redundant_imports = "deny"
+# `deny`, not `forbid`: the tests that signal a process expect it.
+unsafe_code = "deny"
+unreachable_pub = "deny"
+unused_qualifications = "deny"
+
 [features]
 # The binary the e2e suite runs: the production configuration plus where
 # ProxyMode dials. Never in a release build; `cargo test --features e2e`.

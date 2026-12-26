@@ -330,6 +330,7 @@ impl Notary {
     fn signal(&self, signal: libc::c_int) {
         let pid = libc::pid_t::try_from(self.child.id()).expect("a pid");
         // SAFETY: kill(2) on a pid this test spawned and still owns.
+        #[expect(unsafe_code, reason = "kill(2) has no safe form in std")]
         let rc = unsafe { libc::kill(pid, signal) };
         assert_eq!(rc, 0, "kill: {}", std::io::Error::last_os_error());
     }
@@ -398,12 +399,19 @@ impl Notary {
         }
         let pid = libc::pid_t::try_from(self.child.id()).expect("a pid");
         // SAFETY: kill(2) on a pid this test spawned and still owns.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        #[expect(unsafe_code, reason = "kill(2) has no safe form in std")]
+        unsafe {
+            libc::kill(pid, libc::SIGTERM)
+        };
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while std::time::Instant::now() < deadline {
             if self.child.try_wait().ok().flatten().is_some() {
                 return;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "`Drop` cannot await, and std's `Child` has no wait with a deadline"
+            )]
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = self.child.kill();
