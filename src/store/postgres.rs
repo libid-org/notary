@@ -29,6 +29,7 @@ use std::{
     str::FromStr,
     time::Duration,
 };
+use tokio::time::timeout;
 
 use sqlx::{
     postgres::{
@@ -138,7 +139,7 @@ impl PostgresStore {
         let description = format!("postgres ({})", PostgresUrl::new(url));
         let base = PgConnectOptions::from_str(url)
             .map_err(|e| StoreError(format!("{description}: {e}")))?;
-        let mut conn = tokio::time::timeout(
+        let mut conn = timeout(
             CONNECT_TIMEOUT,
             PgConnection::connect_with(&base.clone().options(MIGRATION_OPTIONS)),
         )
@@ -153,7 +154,7 @@ impl PostgresStore {
         // migrations/: every replica runs this at startup; sqlx's advisory
         // lock serialises them, the first applies what is pending and the
         // rest find nothing to do. The pod is not ready until it returns.
-        tokio::time::timeout(MIGRATION_TIMEOUT, sqlx::migrate!().run_direct(&mut conn))
+        timeout(MIGRATION_TIMEOUT, sqlx::migrate!().run_direct(&mut conn))
             .await
             .map_err(|_| {
                 StoreError(format!(
@@ -172,7 +173,7 @@ impl PostgresStore {
             // long as it takes. Asked here first, a silent one is closed.
             .after_release(|conn, _| {
                 Box::pin(async move {
-                    tokio::time::timeout(ANSWER_TIMEOUT, conn.ping())
+                    timeout(ANSWER_TIMEOUT, conn.ping())
                         .await
                         .map_err(io::Error::from)??;
                     Ok(true)
@@ -186,14 +187,12 @@ impl PostgresStore {
     pub(super) async fn in_time<T>(
         call: impl Future<Output = Result<T, StoreError>>,
     ) -> Result<T, StoreError> {
-        tokio::time::timeout(ANSWER_TIMEOUT, call)
-            .await
-            .unwrap_or_else(|_| {
-                Err(StoreError(format!(
-                    "no answer within {}s",
-                    ANSWER_TIMEOUT.as_secs()
-                )))
-            })
+        timeout(ANSWER_TIMEOUT, call).await.unwrap_or_else(|_| {
+            Err(StoreError(format!(
+                "no answer within {}s",
+                ANSWER_TIMEOUT.as_secs()
+            )))
+        })
     }
 
     /// A pooled transaction at the isolation this module is written for.
@@ -404,9 +403,21 @@ impl LimitStore for PostgresStore {
 mod tests {
     use std::sync::Arc;
 
-    use tokio::net::{
-        TcpListener,
-        TcpStream,
+    use tokio::{
+        io::copy_bidirectional,
+        net::{
+            TcpListener,
+            TcpStream,
+        },
+        sync::{
+            oneshot,
+            watch,
+            watch::Sender,
+        },
+        time::{
+            sleep,
+            timeout,
+        },
     };
 
     use super::*;
@@ -636,8 +647,8 @@ mod tests {
         };
         let url = url().expect("a store means a url");
         let (stuck, other) = (fresh_client(), fresh_client());
-        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
         let holder = tokio::spawn(async move {
             let mut conn = PgConnection::connect(&url).await?;
             // The same key `lock_client` takes, as a session lock.
@@ -649,7 +660,7 @@ mod tests {
             // Released on request, or after long enough that a call with
             // no lock timeout comes back granted and fails the test rather
             // than hanging it.
-            let _ = tokio::time::timeout(Duration::from_secs(8), release_rx).await;
+            let _ = timeout(Duration::from_secs(8), release_rx).await;
             conn.close().await
         });
         locked_rx.await.expect("holder took the lock");
@@ -738,7 +749,7 @@ mod tests {
     /// nothing, for good. Those made once it speaks again work.
     struct Line {
         url: String,
-        silent: tokio::sync::watch::Sender<bool>,
+        silent: Sender<bool>,
     }
 
     impl Line {
@@ -752,7 +763,7 @@ mod tests {
             let here = listener.local_addr().unwrap();
             url.set_host(Some("127.0.0.1")).unwrap();
             url.set_port(Some(here.port())).unwrap();
-            let (silent, heard) = tokio::sync::watch::channel(false);
+            let (silent, heard) = watch::channel(false);
             tokio::spawn(async move {
                 loop {
                     let (mut client, _) = listener.accept().await.unwrap();
@@ -760,7 +771,7 @@ mod tests {
                     let mut heard = heard.clone();
                     tokio::spawn(async move {
                         tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                            _ = copy_bidirectional(&mut client, &mut server) => {}
                             _ = async { heard.wait_for(|silent| *silent).await.map(drop) } => {
                                 std::future::pending::<()>().await;
                             }
@@ -800,7 +811,7 @@ mod tests {
             })
             .collect();
         // Nothing announces a wait for a lock, and it lasts a second at most.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_locks AS waiting JOIN pg_locks AS held \
@@ -813,7 +824,7 @@ mod tests {
                 if waiting == i64::from(MAX_CONNECTIONS) {
                     return Ok::<_, StoreError>(());
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -822,7 +833,7 @@ mod tests {
         held.commit().await?;
 
         for call in calls {
-            let answer = tokio::time::timeout(2 * ANSWER_TIMEOUT, call)
+            let answer = timeout(2 * ANSWER_TIMEOUT, call)
                 .await
                 .expect("a call outlived a silent database")
                 .expect("the call ran");
@@ -830,7 +841,7 @@ mod tests {
         }
 
         line.silent.send_replace(false);
-        tokio::time::timeout(3 * ANSWER_TIMEOUT, async {
+        timeout(3 * ANSWER_TIMEOUT, async {
             while store.try_lease(&fresh_client(), 1, LEASE).await.is_err() {}
         })
         .await

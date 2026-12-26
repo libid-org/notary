@@ -30,6 +30,7 @@ use axum::{
     },
     http::{
         header::RETRY_AFTER,
+        HeaderMap,
         StatusCode,
     },
     response::{
@@ -38,6 +39,7 @@ use axum::{
     },
 };
 use futures_util::{
+    stream::SplitStream,
     FutureExt,
     SinkExt,
     StreamExt,
@@ -57,10 +59,22 @@ use tlsn::{
     },
     Session,
 };
-use tokio::io::{
-    AsyncBufReadExt,
-    AsyncReadExt,
-    AsyncWriteExt,
+use tokio::{
+    io,
+    io::{
+        copy_bidirectional,
+        duplex,
+        AsyncBufReadExt,
+        AsyncRead,
+        AsyncReadExt,
+        AsyncWrite,
+        AsyncWriteExt,
+        BufReader,
+        DuplexStream,
+    },
+    sync::oneshot,
+    task::JoinError,
+    time::timeout,
 };
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -100,7 +114,7 @@ const RETRY_AFTER_SECS: &str = "60";
 pub(super) async fn notarize_proxy_ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     State(state): State<NotaryState>,
 ) -> Response {
     state
@@ -120,7 +134,7 @@ pub(super) async fn notarize_proxy_ws_handler(
 pub(super) async fn internal_notarize_proxy_ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     State(state): State<NotaryState>,
 ) -> Response {
     if let Some(header) = PROXIED_BY
@@ -151,7 +165,7 @@ impl NotaryState {
         tier: Tier,
         ws: WebSocketUpgrade,
         peer: SocketAddr,
-        headers: axum::http::HeaderMap,
+        headers: HeaderMap,
     ) -> Response {
         // What one WebSocket message may carry: the relay reads in
         // RELAY_READ_BYTES and buffers a message whole, so a larger cap
@@ -201,7 +215,7 @@ impl NotaryState {
     async fn admit_public_upgrade(
         &self,
         peer: SocketAddr,
-        headers: &axum::http::HeaderMap,
+        headers: &HeaderMap,
     ) -> std::result::Result<ClientKey, Response> {
         // Who this session counts against. A refusal here is a refusal, never a
         // fallback to the socket peer: behind a load balancer that peer is the
@@ -279,11 +293,8 @@ impl NotaryState {
 
         // The session starts here, not at the upgrade: a slot is worth spending
         // once there is a session to spend it on.
-        let first = match tokio::time::timeout(
-            self.setup_deadline,
-            first_relayed_bytes(&mut ws_rx),
-        )
-        .await
+        let first = match timeout(self.setup_deadline, first_relayed_bytes(&mut ws_rx))
+            .await
         {
             Ok(Some(first)) => first,
             Ok(None) => {
@@ -377,12 +388,12 @@ impl NotaryState {
             return;
         };
 
-        let (io_a, io_b) = tokio::io::duplex(RELAY_PIPE_BYTES);
-        let (mut pipe_reader, mut pipe_writer) = tokio::io::split(io_a);
+        let (io_a, io_b) = duplex(RELAY_PIPE_BYTES);
+        let (mut pipe_reader, mut pipe_writer) = io::split(io_a);
 
         // Keep inbound and outbound ownership separate. Whichever direction ends
         // first must not cancel a write already accepted in the other direction.
-        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<SessionEnd>();
+        let (end_tx, end_rx) = oneshot::channel::<SessionEnd>();
         let inbound_task = AbortOnDrop::new(tokio::spawn(async move {
             // The frame that started the session, put back in front of the rest.
             if pipe_writer.write_all(&first).await.is_ok() {
@@ -494,7 +505,7 @@ impl NotaryState {
             result
         };
 
-        match tokio::time::timeout(self.connection_deadline, protocol).await {
+        match timeout(self.connection_deadline, protocol).await {
             Ok(Ok(())) => {}
             Ok(Err(Error::ProxyDataCapExceeded {
                 authority,
@@ -541,7 +552,7 @@ impl NotaryState {
         relayed: &Arc<DataCap>,
     ) -> Result<AttestationWire>
     where
-        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+        T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let session = Session::new(socket.compat());
         let (driver, mut handle) = session.split();
@@ -588,7 +599,7 @@ impl NotaryState {
                 .proxy_server_addr
                 .map(Target::Override)
                 .unwrap_or_else(|| Target::Named(format!("{server_name_str}:443")));
-            let (server_io, proxy_io) = tokio::io::duplex(RELAY_PIPE_BYTES);
+            let (server_io, proxy_io) = duplex(RELAY_PIPE_BYTES);
 
             // The relay is the only unbounded thing in ProxyMode: tlsn buffers
             // every relayed byte for the tag check that follows, so the cap on the
@@ -778,11 +789,11 @@ enum UpstreamEnd {
 /// Until then the target sees nothing, so it cannot drop an idle connection
 /// while the prover prepares.
 async fn forward_upstream(
-    socket: tokio::io::DuplexStream,
+    socket: DuplexStream,
     target: &Target,
     cap: Arc<DataCap>,
 ) -> std::result::Result<(), UpstreamEnd> {
-    let mut socket = tokio::io::BufReader::new(socket);
+    let mut socket = BufReader::new(socket);
     match socket.fill_buf().await {
         Ok([]) => return Err(UpstreamEnd::ProverLeft),
         Ok(_) => {}
@@ -791,7 +802,7 @@ async fn forward_upstream(
     tracing::info!(%target, "ProxyMode: connecting");
     let server = target.dial().await.map_err(UpstreamEnd::Connect)?;
     let mut server = CappedIo::new(server, cap);
-    tokio::io::copy_bidirectional(&mut socket, &mut server)
+    copy_bidirectional(&mut socket, &mut server)
         .await
         .map_err(UpstreamEnd::Relay)?;
     Ok(())
@@ -821,9 +832,7 @@ enum SessionEnd {
 /// Only a binary frame starts a session. Pings and text do not: a socket kept
 /// warm by pings is still an idle socket, and the point of waiting here is
 /// that idle sockets hold no session slot.
-async fn first_relayed_bytes(
-    ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
-) -> Option<Vec<u8>> {
+async fn first_relayed_bytes(ws_rx: &mut SplitStream<WebSocket>) -> Option<Vec<u8>> {
     while let Some(Ok(msg)) = ws_rx.next().await {
         match msg {
             Message::Binary(data) => return Some(data.to_vec()),
@@ -841,7 +850,7 @@ async fn first_relayed_bytes(
 /// pending -- and its slot taken -- until the connection deadline. (Same
 /// race, and the same fix, as `libid_tlsn::verifier` on the TCP path.)
 fn driver_finished_early<T, E: std::fmt::Display>(
-    result: std::result::Result<std::result::Result<T, E>, tokio::task::JoinError>,
+    result: std::result::Result<std::result::Result<T, E>, JoinError>,
 ) -> Error {
     match result {
         // The mux closed cleanly before a session: the browser went away.
@@ -857,8 +866,28 @@ fn driver_finished_early<T, E: std::fmt::Display>(
 
 #[cfg(test)]
 mod tests {
-    use crate::server::tests::ONE_SESSION_AT_A_TIME;
+    use crate::{
+        error::Error,
+        limits::{
+            RELAY_PIPE_BYTES,
+            RELAY_READ_BYTES,
+        },
+        server::tests::{
+            test_signer,
+            ONE_SESSION_AT_A_TIME,
+        },
+    };
     use std::sync::Arc;
+    use tlsn::config::{
+        prover::ProverConfig,
+        tls_commit::proxy::ProxyTlsConfig,
+    };
+    use tokio::{
+        io,
+        io::duplex,
+        time,
+        time::timeout,
+    };
 
     #[tokio::test(flavor = "multi_thread")]
     async fn proxy_protocol_returns_attestation_on_the_reclaimed_websocket() {
@@ -953,10 +982,10 @@ mod tests {
                 .await
                 .unwrap();
         let (mut ws_tx, mut ws_rx) = websocket.split();
-        let (browser_io, pump_io) = tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
+        let (browser_io, pump_io) = duplex(RELAY_PIPE_BYTES);
         let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
         let pump_task = tokio::spawn(async move {
-            let (mut pipe_reader, mut pipe_writer) = tokio::io::split(pump_io);
+            let (mut pipe_reader, mut pipe_writer) = io::split(pump_io);
             let ws_to_pipe = async {
                 while let Some(message) = ws_rx.next().await {
                     match message.unwrap() {
@@ -973,7 +1002,7 @@ mod tests {
                 }
             };
             let pipe_to_ws = async {
-                let mut buf = vec![0u8; crate::limits::RELAY_READ_BYTES];
+                let mut buf = vec![0u8; RELAY_READ_BYTES];
                 loop {
                     match pipe_reader.read(&mut buf).await.unwrap() {
                         0 => break,
@@ -1055,7 +1084,7 @@ mod tests {
             target_task.await.unwrap();
         };
 
-        tokio::time::timeout(Duration::from_secs(30), protocol)
+        timeout(Duration::from_secs(30), protocol)
             .await
             .expect("local ProxyMode smoke timed out");
         pump_task.await.unwrap();
@@ -1088,19 +1117,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = super::Target::Override(listener.local_addr().unwrap());
         let cap = super::DataCap::new(1024);
-        let (mut prover, relay) = tokio::io::duplex(32);
+        let (mut prover, relay) = duplex(32);
         let count = Arc::clone(&cap);
         let pump =
             tokio::spawn(
                 async move { super::forward_upstream(relay, &target, count).await },
             );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(60), listener.accept())
-                .await
-                .is_err()
-        );
+        assert!(timeout(Duration::from_secs(60), listener.accept())
+            .await
+            .is_err());
         // The clock runs from here: a paused one skips to the dial's timeout.
-        tokio::time::resume();
+        time::resume();
         prover.write_all(b"TLS").await.unwrap();
         let (mut target, _) = listener.accept().await.unwrap();
         let mut bytes = [0; 3];
@@ -1120,7 +1147,7 @@ mod tests {
     async fn cancellation_before_tls_does_not_dial_the_target() {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (prover, relay) = tokio::io::duplex(32);
+        let (prover, relay) = duplex(32);
         drop(prover);
         let error = super::forward_upstream(
             relay,
@@ -1158,8 +1185,7 @@ mod tests {
             .build()
             .unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut state =
-            super::NotaryState::for_tests(crate::server::tests::test_signer().await);
+        let mut state = super::NotaryState::for_tests(test_signer().await);
         state.proxy_root_store = Arc::new(config.root_store.clone());
         state.proxy_server_addr = Some(target.local_addr().unwrap());
         let target_task = tokio::spawn(async move {
@@ -1167,7 +1193,7 @@ mod tests {
             assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
             // TCP succeeded and ClientHello arrived, but no ServerHello follows.
         });
-        let (client, server) = tokio::io::duplex(super::RELAY_PIPE_BYTES);
+        let (client, server) = duplex(super::RELAY_PIPE_BYTES);
         let server_task = tokio::spawn(async move {
             state
                 .run_proxy_verifier_session(server, &super::DataCap::new(100_000))
@@ -1175,7 +1201,7 @@ mod tests {
         });
         let mut prover = SdkProver::new(config).unwrap();
         prover.setup(client.compat()).await.unwrap();
-        let result = tokio::time::timeout(
+        let result = timeout(
             Duration::from_secs(3),
             prover.send_request_proxy(
                 HttpRequest::get(format!("https://{SERVER_DOMAIN}/"))
@@ -1186,7 +1212,7 @@ mod tests {
         .expect("early upstream EOF left the HTTP operation pending");
         assert!(result.is_err());
         target_task.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), server_task)
+        timeout(Duration::from_secs(3), server_task)
             .await
             .expect("notary retained a failed session")
             .unwrap()
@@ -1204,10 +1230,9 @@ mod tests {
 
         let _slot = ONE_SESSION_AT_A_TIME.lock().await;
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut state =
-            super::NotaryState::for_tests(crate::server::tests::test_signer().await);
+        let mut state = super::NotaryState::for_tests(test_signer().await);
         state.proxy_server_addr = Some(target.local_addr().unwrap());
-        let (client, server) = tokio::io::duplex(super::RELAY_PIPE_BYTES);
+        let (client, server) = duplex(super::RELAY_PIPE_BYTES);
         let server_task = tokio::spawn(async move {
             state
                 .run_proxy_verifier_session(server, &super::DataCap::new(100_000))
@@ -1216,15 +1241,11 @@ mod tests {
 
         let mut session = Session::new(client.compat());
         let prover = session
-            .new_prover(
-                tlsn::config::prover::ProverConfig::builder()
-                    .build()
-                    .unwrap(),
-            )
+            .new_prover(ProverConfig::builder().build().unwrap())
             .unwrap();
         let (driver, handle) = session.split();
         let driver = tokio::spawn(driver);
-        let config = tlsn::config::tls_commit::proxy::ProxyTlsConfig::builder()
+        let config = ProxyTlsConfig::builder()
             .server_name(tlsn_server_fixture_certs::SERVER_DOMAIN.try_into().unwrap())
             .build()
             .unwrap();
@@ -1237,13 +1258,13 @@ mod tests {
         // the transport first; only the notary's outcome is under test.
         drop(driver.await.unwrap());
 
-        let error = tokio::time::timeout(Duration::from_secs(3), server_task)
+        let error = timeout(Duration::from_secs(3), server_task)
             .await
             .expect("notary retained a session whose browser left")
             .unwrap()
             .unwrap_err();
         assert!(
-            matches!(error, crate::error::Error::ProverLeft),
+            matches!(error, Error::ProverLeft),
             "a browser leaving reads as something else: {error}"
         );
     }
@@ -1277,19 +1298,32 @@ mod tests {
             SERVER_DOMAIN,
         };
         use tokio::{
+            io,
             io::{
+                duplex,
                 AsyncReadExt,
                 AsyncWriteExt,
                 DuplexStream,
             },
             net::TcpListener,
-            sync::Semaphore,
+            sync::{
+                Notify,
+                Semaphore,
+            },
+            task::JoinHandle,
+            time::{
+                sleep,
+                timeout,
+            },
         };
         use tokio_tungstenite::{
             connect_async,
             tungstenite::{
                 client::IntoClientRequest,
-                http::HeaderValue,
+                http::{
+                    HeaderValue,
+                    Request,
+                },
                 protocol::frame::coding::CloseCode,
                 Message as WsMessage,
             },
@@ -1306,6 +1340,10 @@ mod tests {
             Tier,
         };
         use crate::{
+            limits::{
+                RELAY_PIPE_BYTES,
+                RELAY_READ_BYTES,
+            },
             server::{
                 routes::router,
                 tests::{
@@ -1342,10 +1380,7 @@ mod tests {
 
         /// The upgrade request for `tier`'s route on `notary_addr`, naming
         /// the client in `X-Forwarded-For` when the tier has one.
-        fn upgrade_from(
-            notary_addr: SocketAddr,
-            tier: Tier,
-        ) -> tokio_tungstenite::tungstenite::http::Request<()> {
+        fn upgrade_from(notary_addr: SocketAddr, tier: Tier) -> Request<()> {
             let mut request = format!("ws://{notary_addr}{}", tier.route())
                 .into_client_request()
                 .unwrap();
@@ -1363,15 +1398,14 @@ mod tests {
         async fn browser(
             notary_addr: SocketAddr,
             tier: Tier,
-        ) -> (DuplexStream, tokio::task::JoinHandle<BrowserSide>) {
+        ) -> (DuplexStream, JoinHandle<BrowserSide>) {
             let (websocket, _) = connect_async(upgrade_from(notary_addr, tier))
                 .await
                 .unwrap();
             let (mut ws_tx, mut ws_rx) = websocket.split();
-            let (browser_io, pump_io) =
-                tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
+            let (browser_io, pump_io) = duplex(RELAY_PIPE_BYTES);
             let pump = tokio::spawn(async move {
-                let (mut pipe_reader, mut pipe_writer) = tokio::io::split(pump_io);
+                let (mut pipe_reader, mut pipe_writer) = io::split(pump_io);
                 let mut seen = BrowserSide {
                     binary: Vec::new(),
                     close: None,
@@ -1398,7 +1432,7 @@ mod tests {
                     seen
                 };
                 let pipe_to_ws = async {
-                    let mut buf = vec![0u8; crate::limits::RELAY_READ_BYTES];
+                    let mut buf = vec![0u8; RELAY_READ_BYTES];
                     loop {
                         match pipe_reader.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
@@ -1426,7 +1460,7 @@ mod tests {
 
         /// Serve `router(state, true)` -- both routes -- on an ephemeral
         /// port; the task is aborted by the test that spawned it.
-        async fn serve(state: NotaryState) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        async fn serve(state: NotaryState) -> (SocketAddr, JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let task = tokio::spawn(async move {
@@ -1445,14 +1479,14 @@ mod tests {
         /// notary can be looked at while admission is in progress. Once let
         /// go, everything fits.
         struct Gate {
-            entered: tokio::sync::Notify,
+            entered: Notify,
             go: Semaphore,
         }
 
         impl Gate {
             fn new() -> Arc<Self> {
                 Arc::new(Self {
-                    entered: tokio::sync::Notify::new(),
+                    entered: Notify::new(),
                     go: Semaphore::new(0),
                 })
             }
@@ -1472,12 +1506,12 @@ mod tests {
                 _: &ClientKey,
                 _: usize,
                 _: Duration,
-            ) -> std::result::Result<Option<LeaseId>, StoreError> {
+            ) -> Result<Option<LeaseId>, StoreError> {
                 self.0.park().await;
                 Ok(Some(LeaseId::new()))
             }
 
-            async fn release(&self, _: &LeaseId) -> std::result::Result<(), StoreError> {
+            async fn release(&self, _: &LeaseId) -> Result<(), StoreError> {
                 self.0.park().await;
                 Ok(())
             }
@@ -1488,7 +1522,7 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<bool, StoreError> {
+            ) -> Result<bool, StoreError> {
                 self.0.park().await;
                 Ok(true)
             }
@@ -1499,7 +1533,7 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<bool, StoreError> {
+            ) -> Result<bool, StoreError> {
                 self.0.park().await;
                 Ok(true)
             }
@@ -1510,12 +1544,12 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<(), StoreError> {
+            ) -> Result<(), StoreError> {
                 self.0.park().await;
                 Ok(())
             }
 
-            async fn sweep(&self) -> std::result::Result<u64, StoreError> {
+            async fn sweep(&self) -> Result<u64, StoreError> {
                 self.0.park().await;
                 Ok(0)
             }
@@ -1542,7 +1576,7 @@ mod tests {
                     .await
                     .expect("the upgrade is admitted once the store answers")
             });
-            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            timeout(Duration::from_secs(5), gate.entered.notified())
                 .await
                 .expect("admission never asked the store");
             assert_eq!(
@@ -1558,10 +1592,10 @@ mod tests {
             drop(socket);
             let idle = async {
                 while !in_flight.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    sleep(Duration::from_millis(10)).await;
                 }
             };
-            tokio::time::timeout(Duration::from_secs(5), idle)
+            timeout(Duration::from_secs(5), idle)
                 .await
                 .expect("the connection never left flight");
 
@@ -1605,7 +1639,7 @@ mod tests {
             };
             tokio::pin!(session);
 
-            let seen = tokio::time::timeout(Duration::from_secs(30), async {
+            let seen = timeout(Duration::from_secs(30), async {
                 tokio::select! {
                     outcome = &mut session => {
                         assert!(outcome.is_err(), "a request to a refused target must not succeed");
@@ -1638,14 +1672,13 @@ mod tests {
         /// `browser_io` with one bit flipped in each byte of `at` that the prover
         /// sends, as a prover that computes wrong values would send them.
         fn corrupted(browser_io: DuplexStream, at: StepBy<Range<usize>>) -> DuplexStream {
-            let (prover_io, corrupting_io) =
-                tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
+            let (prover_io, corrupting_io) = duplex(RELAY_PIPE_BYTES);
             tokio::spawn(async move {
-                let (mut from_prover, mut to_prover) = tokio::io::split(corrupting_io);
-                let (mut from_notary, mut to_notary) = tokio::io::split(browser_io);
+                let (mut from_prover, mut to_prover) = io::split(corrupting_io);
+                let (mut from_notary, mut to_notary) = io::split(browser_io);
                 let upstream = async {
                     let mut sent = 0;
-                    let mut buf = vec![0u8; crate::limits::RELAY_READ_BYTES];
+                    let mut buf = vec![0u8; RELAY_READ_BYTES];
                     while let Ok(n @ 1..) = from_prover.read(&mut buf).await {
                         for flipped in at.clone() {
                             if (sent..sent + n).contains(&flipped) {
@@ -1659,7 +1692,7 @@ mod tests {
                     }
                 };
                 let downstream = async {
-                    let _ = tokio::io::copy(&mut from_notary, &mut to_prover).await;
+                    let _ = io::copy(&mut from_notary, &mut to_prover).await;
                     let _ = to_prover.shutdown().await;
                 };
                 tokio::join!(upstream, downstream);
@@ -1695,7 +1728,7 @@ mod tests {
             );
             tokio::pin!(setup);
 
-            let seen = tokio::time::timeout(Duration::from_secs(30), async {
+            let seen = timeout(Duration::from_secs(30), async {
                 tokio::select! {
                     outcome = &mut setup => {
                         assert!(outcome.is_err(), "a corrupted setup must not succeed");
@@ -1767,7 +1800,7 @@ mod tests {
             // the transport, this SDK prover's session driver dies and its
             // proxy stream never wakes, which is the client's business.
             // Either way it must not succeed.
-            let seen = tokio::time::timeout(Duration::from_secs(30), async {
+            let seen = timeout(Duration::from_secs(30), async {
                 tokio::select! {
                     outcome = &mut session => {
                         assert!(outcome.is_err(), "a request over the cap must not succeed");
@@ -1826,7 +1859,7 @@ mod tests {
         async fn complete_session(
             tier: Tier,
             mut state: NotaryState,
-        ) -> (SocketAddr, BrowserSide, tokio::task::JoinHandle<()>) {
+        ) -> (SocketAddr, BrowserSide, JoinHandle<()>) {
             let prover_config = ProverConfig::builder(SERVER_DOMAIN)
                 .mode(ProverMode::Proxy)
                 .root_certs(vec![CA_CERT_DER.to_vec()])
@@ -1873,7 +1906,7 @@ mod tests {
                 let mut io = prover.finish().await.unwrap().compat();
                 let _: AttestationWire = read_msg(&mut io).await.unwrap();
             };
-            tokio::time::timeout(Duration::from_secs(30), session)
+            timeout(Duration::from_secs(30), session)
                 .await
                 .expect("local ProxyMode session timed out");
             let seen = pump.await.unwrap();
@@ -1908,10 +1941,10 @@ mod tests {
                     if response.status() != 101 {
                         return response;
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    sleep(Duration::from_millis(20)).await;
                 }
             };
-            let refused = tokio::time::timeout(Duration::from_secs(5), refused)
+            let refused = timeout(Duration::from_secs(5), refused)
                 .await
                 .expect("the bytes window never refused an upgrade");
             assert_eq!(refused.status(), 429);
@@ -1933,11 +1966,11 @@ mod tests {
                 _: &ClientKey,
                 _: usize,
                 _: Duration,
-            ) -> std::result::Result<Option<LeaseId>, StoreError> {
+            ) -> Result<Option<LeaseId>, StoreError> {
                 Err(StoreError("down".into()))
             }
 
-            async fn release(&self, _: &LeaseId) -> std::result::Result<(), StoreError> {
+            async fn release(&self, _: &LeaseId) -> Result<(), StoreError> {
                 Err(StoreError("down".into()))
             }
 
@@ -1947,7 +1980,7 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<bool, StoreError> {
+            ) -> Result<bool, StoreError> {
                 Err(StoreError("down".into()))
             }
 
@@ -1957,7 +1990,7 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<bool, StoreError> {
+            ) -> Result<bool, StoreError> {
                 Err(StoreError("down".into()))
             }
 
@@ -1967,11 +2000,11 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<(), StoreError> {
+            ) -> Result<(), StoreError> {
                 Err(StoreError("down".into()))
             }
 
-            async fn sweep(&self) -> std::result::Result<u64, StoreError> {
+            async fn sweep(&self) -> Result<u64, StoreError> {
                 Err(StoreError("down".into()))
             }
 
@@ -1991,11 +2024,11 @@ mod tests {
                 _: &ClientKey,
                 _: usize,
                 _: Duration,
-            ) -> std::result::Result<Option<LeaseId>, StoreError> {
+            ) -> Result<Option<LeaseId>, StoreError> {
                 panic!("the internal route asked the store for a lease")
             }
 
-            async fn release(&self, _: &LeaseId) -> std::result::Result<(), StoreError> {
+            async fn release(&self, _: &LeaseId) -> Result<(), StoreError> {
                 panic!("the internal route released a lease")
             }
 
@@ -2005,7 +2038,7 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<bool, StoreError> {
+            ) -> Result<bool, StoreError> {
                 panic!("the internal route counted in the store")
             }
 
@@ -2015,7 +2048,7 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<bool, StoreError> {
+            ) -> Result<bool, StoreError> {
                 panic!("the internal route asked the store for room")
             }
 
@@ -2025,11 +2058,11 @@ mod tests {
                 _: Dimension,
                 _: u64,
                 _: &WindowLimits,
-            ) -> std::result::Result<(), StoreError> {
+            ) -> Result<(), StoreError> {
                 panic!("the internal route charged the store")
             }
 
-            async fn sweep(&self) -> std::result::Result<u64, StoreError> {
+            async fn sweep(&self) -> Result<u64, StoreError> {
                 panic!("the internal route swept the store")
             }
 
@@ -2086,7 +2119,7 @@ mod tests {
                     }
                 }
             };
-            let frame = tokio::time::timeout(Duration::from_secs(5), close)
+            let frame = timeout(Duration::from_secs(5), close)
                 .await
                 .expect("the notary never closed the session")
                 .expect("closed without a close frame");

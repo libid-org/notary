@@ -3,6 +3,7 @@
 //! path and, through `Drop`, on every other one.
 
 use std::sync::Arc;
+use tokio::runtime::Handle;
 
 use libid_limits::ClientKey;
 
@@ -72,7 +73,7 @@ impl Drop for Accounting {
         let Some(bill) = self.bill.take() else {
             return;
         };
-        match tokio::runtime::Handle::try_current() {
+        match Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(bill.settle());
             }

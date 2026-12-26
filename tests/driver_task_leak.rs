@@ -12,6 +12,14 @@
 //!   which detaches the task instead of cancelling it.
 
 use std::time::Duration;
+use tokio::{
+    net::TcpStream,
+    runtime::Builder,
+    time::{
+        sleep,
+        timeout,
+    },
+};
 
 use clap::Parser;
 use notary::{
@@ -31,7 +39,7 @@ const CYCLES: usize = 20;
 fn probe_connections_leave_no_live_tasks() {
     // A dedicated runtime whose only tasks are the server's, so
     // `num_alive_tasks` counts leaked handlers/drivers and nothing else.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
@@ -59,7 +67,7 @@ fn probe_connections_leave_no_live_tasks() {
         // protocol. Each cycle spawns one handler task, whose verifier must
         // fail fast on the dead socket instead of wedging.
         for cycle in 0..CYCLES {
-            let stream = tokio::net::TcpStream::connect(addr)
+            let stream = TcpStream::connect(addr)
                 .await
                 .unwrap_or_else(|e| panic!("cycle {cycle}: connect: {e}"));
             drop(stream);
@@ -67,20 +75,17 @@ fn probe_connections_leave_no_live_tasks() {
 
         // The server must still accept fresh connections after the probe
         // storm — i.e. nothing wedged the accept path.
-        let probe = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::TcpStream::connect(addr),
-        )
-        .await
-        .expect("server unresponsive after probe connections")
-        .expect("server refused a connection after probe connections");
+        let probe = timeout(Duration::from_secs(5), TcpStream::connect(addr))
+            .await
+            .expect("server unresponsive after probe connections")
+            .expect("server refused a connection after probe connections");
         drop(probe);
 
         // Let the per-connection handlers observe their dead sockets and
         // finish, then stop the long-lived tasks.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        sleep(Duration::from_secs(2)).await;
         handle.shutdown();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        sleep(Duration::from_millis(500)).await;
     });
 
     // Only the block_on future ran on this runtime, and it has completed, so

@@ -16,9 +16,12 @@ use ipnet::{
     Ipv4Net,
     Ipv6Net,
 };
-use tokio::net::{
-    lookup_host,
-    TcpStream,
+use tokio::{
+    net::{
+        lookup_host,
+        TcpStream,
+    },
+    time::timeout,
 };
 
 /// How long one address has to answer before the next is tried.
@@ -113,12 +116,11 @@ async fn dial_first(
 ) -> Result<TcpStream, DialError> {
     let mut failed = DialError::NoPublicAddress;
     for address in addresses {
-        let error =
-            match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(address)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(error)) => error,
-                Err(elapsed) => elapsed.into(),
-            };
+        let error = match timeout(DIAL_TIMEOUT, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => error,
+            Err(elapsed) => elapsed.into(),
+        };
         failed = DialError::Unreachable { address, error };
     }
     Err(failed)
@@ -142,7 +144,10 @@ mod tests {
             TcpListener,
             TcpSocket,
         },
-        time::Instant,
+        time::{
+            timeout,
+            Instant,
+        },
     };
 
     use super::*;
@@ -244,8 +249,7 @@ mod tests {
             matches!(refused, Err(DialError::NoPublicAddress)),
             "{refused:?}"
         );
-        let dialled =
-            tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        let dialled = timeout(Duration::from_millis(200), listener.accept()).await;
         assert!(dialled.is_err(), "{dialled:?}");
     }
 
@@ -266,8 +270,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let mut queued = Vec::new();
         while let Ok(stream) =
-            tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(address))
-                .await
+            timeout(Duration::from_millis(500), TcpStream::connect(address)).await
         {
             queued.push(stream.unwrap());
         }
@@ -284,7 +287,7 @@ mod tests {
         let started = Instant::now();
         // A system gives up by itself too, after eight seconds or more.
         let in_time = DIAL_TIMEOUT + Duration::from_secs(2);
-        let stream = tokio::time::timeout(in_time, dial_first([quiet, address]))
+        let stream = timeout(in_time, dial_first([quiet, address]))
             .await
             .expect("the next address was not tried")
             .unwrap();
