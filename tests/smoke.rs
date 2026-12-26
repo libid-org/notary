@@ -8,6 +8,7 @@ use notary::{
     server,
     NotaryServerConfig,
 };
+use serde::Deserialize;
 
 /// anvil #0 — public test key.
 const TEST_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -32,6 +33,14 @@ fn test_config(ws_port: u16) -> NotaryServerConfig {
     ])
 }
 
+/// What `/info` answers.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Info {
+    version: String,
+    public_key: String,
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn info_works() {
     let (handle, _) = common::start_server(test_config).await;
@@ -40,7 +49,7 @@ async fn info_works() {
     let client = reqwest::Client::new();
 
     // GET /info serves the version and the notary's compressed public key.
-    let info: serde_json::Value = client
+    let info: Info = client
         .get(format!("{base}/info"))
         .send()
         .await
@@ -48,8 +57,8 @@ async fn info_works() {
         .json()
         .await
         .expect("info json");
-    assert_eq!(info["publicKey"], TEST_PUBKEY);
-    assert_eq!(info["version"], format!("v{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(info.public_key, TEST_PUBKEY);
+    assert_eq!(info.version, format!("v{}", env!("CARGO_PKG_VERSION")));
 
     handle.shutdown();
 }

@@ -35,6 +35,12 @@ struct InfoResponse {
     public_key: String,
 }
 
+/// The health check's answer.
+#[derive(Serialize)]
+struct Health {
+    status: &'static str,
+}
+
 /// The HTTP routes. With `internal_proxy_route` the internal ProxyMode
 /// route is mounted beside the public one; without it that path is a 404
 /// like any other.
@@ -59,7 +65,7 @@ pub(super) fn router(notary: NotaryState, internal_proxy_route: bool) -> Router 
 async fn info_handler(State(state): State<NotaryState>) -> Json<InfoResponse> {
     Json(InfoResponse {
         version: format!("v{}", env!("CARGO_PKG_VERSION")),
-        public_key: state.public_key_hex.clone(),
+        public_key: state.public_key_hex,
     })
 }
 
@@ -70,10 +76,10 @@ async fn healthcheck_handler(State(state): State<NotaryState>) -> Response {
     if state.draining.load(Ordering::SeqCst) {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "status": "draining" })),
+            Json(Health { status: "draining" }),
         )
             .into_response()
     } else {
-        Json(serde_json::json!({ "status": "ok" })).into_response()
+        Json(Health { status: "ok" }).into_response()
     }
 }

@@ -66,12 +66,22 @@ use libid_signer::{
     ManagedSigner,
     SignerSource,
 };
-use tlsn::webpki::CertificateDer;
+use tlsn::webpki::{
+    CertificateDer,
+    RootCertStore,
+};
 use tokio::{
-    net::TcpListener,
+    net::{
+        TcpListener,
+        TcpStream,
+    },
     sync::{
         watch,
         Semaphore,
+    },
+    time::{
+        sleep,
+        timeout,
     },
 };
 use tokio_util::task::TaskTracker;
@@ -170,7 +180,7 @@ impl NotaryServerHandle {
             deadline_secs = self.drain_deadline.as_secs(),
             "draining: no new sessions; waiting for the ones in flight"
         );
-        match tokio::time::timeout(self.drain_deadline, self.in_flight.wait()).await {
+        match timeout(self.drain_deadline, self.in_flight.wait()).await {
             Ok(()) => tracing::info!("drained: every session finished"),
             Err(_) => tracing::warn!(
                 sessions = self.in_flight.len(),
@@ -229,7 +239,7 @@ struct NotaryState {
     client_ip_header: ClientIpHeader,
     /// Bytes one ProxyMode session may relay, both directions combined.
     proxy_max_bytes: usize,
-    proxy_root_store: Arc<tlsn::webpki::RootCertStore>,
+    proxy_root_store: Arc<RootCertStore>,
     /// The upstream override `run_with` was given; `None` dials the public
     /// addresses of `<server name>:443`.
     proxy_server_addr: Option<SocketAddr>,
@@ -257,6 +267,9 @@ struct NotaryState {
 }
 
 #[cfg(test)]
+use crate::limits::DEFAULT_MAX_SESSIONS;
+
+#[cfg(test)]
 impl NotaryState {
     /// A state around `signer` with every limit at its default; a test
     /// overrides the one field it exercises.
@@ -264,10 +277,8 @@ impl NotaryState {
         Self {
             public_key_hex: hex::encode(signer.compressed_public_key()),
             signer: Arc::new(signer),
-            proxy_sessions: Arc::new(Semaphore::new(crate::limits::DEFAULT_MAX_SESSIONS)),
-            internal_proxy_sessions: Arc::new(Semaphore::new(
-                crate::limits::DEFAULT_MAX_SESSIONS,
-            )),
+            proxy_sessions: Arc::new(Semaphore::new(DEFAULT_MAX_SESSIONS)),
+            internal_proxy_sessions: Arc::new(Semaphore::new(DEFAULT_MAX_SESSIONS)),
             max_sessions_per_ip: 4,
             limits: Store::memory(),
             per_ip_upgrades: "10/1m,60/30m,100/1h".parse::<WindowLimits>().unwrap(),
@@ -461,10 +472,10 @@ pub async fn run_with(
                                     drop(in_flight);
                                 });
                             }
-                            Err(error) if is_peer_error(&error) => {}
+                            Err(error) if error.is_peers() => {}
                             Err(error) => {
                                 tracing::error!(%error, "TCP accept failed");
-                                tokio::time::sleep(ACCEPT_RETRY).await;
+                                sleep(ACCEPT_RETRY).await;
                             }
                         }
                     }
@@ -482,8 +493,7 @@ pub async fn run_with(
     }
 
     if let Some(listener) = ws_listener {
-        spawn_http_server(
-            listener,
+        listener.spawn_http(
             router(state.clone(), config.internal_proxy_route),
             phase_rx.clone(),
             state.setup_deadline,
@@ -497,7 +507,7 @@ pub async fn run_with(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                () = tokio::time::sleep(SWEEP_EVERY) => {
+                () = sleep(SWEEP_EVERY) => {
                     match sweep_store.sweep().await {
                         Ok(rows) => tracing::debug!(rows, "limits store swept"),
                         Err(error) => tracing::warn!(%error, "limits store sweep failed"),
@@ -525,105 +535,137 @@ pub async fn run_with(
 /// again.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
-/// Serve `app` on `listener` until the phase reaches `Stopped`. Draining
-/// keeps the listener open on purpose: the health check has to be reachable
-/// to say 503.
-///
-/// HTTP/1.1 only: the balancer speaks nothing else to a target and the
-/// WebSocket upgrade is HTTP/1.1. A connection that has not sent its
-/// request headers within `header_deadline` is closed; until it has, it
-/// holds no token, no slot and no client, so this is its only bound.
-fn spawn_http_server(
-    listener: TcpListener,
-    app: Router,
-    mut phase: watch::Receiver<Phase>,
-    header_deadline: Duration,
-) {
-    tokio::spawn(async move {
-        // Connect info so a session's log lines can name the peer.
-        let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-        let connections = TaskTracker::new();
-        loop {
-            let (stream, peer) = tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) if is_peer_error(&error) => continue,
-                    Err(error) => {
-                        tracing::error!(%error, "HTTP accept failed");
-                        tokio::time::sleep(ACCEPT_RETRY).await;
-                        continue;
-                    }
-                },
-                changed = phase.changed() => {
-                    if changed.is_err() || *phase.borrow_and_update() == Phase::Stopped {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            let service = make_service
-                .call(peer)
-                .await
-                .unwrap_or_else(|never| match never {});
-            connections.spawn(serve_connection(
-                stream,
-                peer,
-                service,
-                phase.clone(),
-                header_deadline,
-            ));
-        }
-        drop(listener);
-        connections.close();
-        connections.wait().await;
-    });
+/// The public HTTP port.
+trait HttpPort {
+    /// Serve `app` on it until the phase reaches `Stopped`. Draining
+    /// keeps the listener open on purpose: the health check has to be reachable
+    /// to say 503.
+    ///
+    /// HTTP/1.1 only: the balancer speaks nothing else to a target and the
+    /// WebSocket upgrade is HTTP/1.1. A connection that has not sent its
+    /// request headers within `header_deadline` is closed; until it has, it
+    /// holds no token, no slot and no client, so this is its only bound.
+    fn spawn_http(
+        self,
+        app: Router,
+        phase: watch::Receiver<Phase>,
+        header_deadline: Duration,
+    );
 }
 
-/// One HTTP/1.1 connection, served until the peer is done with it or the
-/// phase reaches `Stopped`, when it is told to finish the request in
-/// progress and close. A WebSocket upgrade hands the stream to its session
-/// and ends the connection here.
-async fn serve_connection(
-    stream: tokio::net::TcpStream,
-    peer: SocketAddr,
-    service: AddExtension<Router, ConnectInfo<SocketAddr>>,
-    mut phase: watch::Receiver<Phase>,
-    header_deadline: Duration,
-) {
-    let mut connection = pin!(http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(header_deadline)
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
-        .with_upgrades());
-    let served = loop {
-        tokio::select! {
-            served = connection.as_mut() => break served,
-            changed = phase.changed() => {
-                if changed.is_err() || *phase.borrow_and_update() == Phase::Stopped {
-                    connection.as_mut().graceful_shutdown();
-                    break connection.await;
-                }
+impl HttpPort for TcpListener {
+    fn spawn_http(
+        self,
+        app: Router,
+        mut phase: watch::Receiver<Phase>,
+        header_deadline: Duration,
+    ) {
+        tokio::spawn(async move {
+            // Connect info so a session's log lines can name the peer.
+            let mut make_service =
+                app.into_make_service_with_connect_info::<SocketAddr>();
+            let connections = TaskTracker::new();
+            loop {
+                let (stream, peer) = tokio::select! {
+                    accepted = self.accept() => match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) if error.is_peers() => continue,
+                        Err(error) => {
+                            tracing::error!(%error, "HTTP accept failed");
+                            sleep(ACCEPT_RETRY).await;
+                            continue;
+                        }
+                    },
+                    changed = phase.changed() => {
+                        if changed.is_err() || *phase.borrow_and_update() == Phase::Stopped {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let service = make_service
+                    .call(peer)
+                    .await
+                    .unwrap_or_else(|never| match never {});
+                connections.spawn(stream.serve_http(
+                    peer,
+                    service,
+                    phase.clone(),
+                    header_deadline,
+                ));
             }
-        }
-    };
-    if let Err(error) = served {
-        tracing::debug!(%peer, %error, "HTTP connection ended");
+            drop(self);
+            connections.close();
+            connections.wait().await;
+        });
     }
 }
 
-/// Whether an accept failed because of the peer, which hung up before it
-/// was accepted, rather than the host. A peer's failure is nothing to
-/// wait out.
-fn is_peer_error(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{
-        ConnectionAborted,
-        ConnectionRefused,
-        ConnectionReset,
-    };
-    matches!(
-        error.kind(),
-        ConnectionRefused | ConnectionAborted | ConnectionReset
-    )
+/// A connection to the public HTTP port.
+trait HttpConnection {
+    /// One HTTP/1.1 connection, served until the peer is done with it or the
+    /// phase reaches `Stopped`, when it is told to finish the request in
+    /// progress and close. A WebSocket upgrade hands the stream to its session
+    /// and ends the connection here.
+    fn serve_http(
+        self,
+        peer: SocketAddr,
+        service: AddExtension<Router, ConnectInfo<SocketAddr>>,
+        phase: watch::Receiver<Phase>,
+        header_deadline: Duration,
+    ) -> impl Future<Output = ()> + Send;
+}
+
+impl HttpConnection for TcpStream {
+    async fn serve_http(
+        self,
+        peer: SocketAddr,
+        service: AddExtension<Router, ConnectInfo<SocketAddr>>,
+        mut phase: watch::Receiver<Phase>,
+        header_deadline: Duration,
+    ) {
+        let mut connection = pin!(http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(header_deadline)
+            .serve_connection(TokioIo::new(self), TowerToHyperService::new(service))
+            .with_upgrades());
+        let served = loop {
+            tokio::select! {
+                served = connection.as_mut() => break served,
+                changed = phase.changed() => {
+                    if changed.is_err() || *phase.borrow_and_update() == Phase::Stopped {
+                        connection.as_mut().graceful_shutdown();
+                        break connection.await;
+                    }
+                }
+            }
+        };
+        if let Err(error) = served {
+            tracing::debug!(%peer, %error, "HTTP connection ended");
+        }
+    }
+}
+
+/// An accept that failed.
+trait AcceptError {
+    /// Whether it failed because of the peer, which hung up before it
+    /// was accepted, rather than the host. A peer's failure is nothing to
+    /// wait out.
+    fn is_peers(&self) -> bool;
+}
+
+impl AcceptError for std::io::Error {
+    fn is_peers(&self) -> bool {
+        use std::io::ErrorKind::{
+            ConnectionAborted,
+            ConnectionRefused,
+            ConnectionReset,
+        };
+        matches!(
+            self.kind(),
+            ConnectionRefused | ConnectionAborted | ConnectionReset
+        )
+    }
 }
 
 #[cfg(test)]
@@ -632,12 +674,12 @@ mod tests {
         ManagedSigner,
         SignerSource,
     };
+    use tokio::sync::Mutex;
 
     /// Each session test drives a real MPC-TLS or ProxyMode setup, which is
     /// CPU-heavy in a debug build. Run at once on a 4-vCPU CI runner they
     /// starve each other past their timeouts; one at a time they fit easily.
-    pub(super) static ONE_SESSION_AT_A_TIME: tokio::sync::Mutex<()> =
-        tokio::sync::Mutex::const_new(());
+    pub(super) static ONE_SESSION_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 
     /// anvil #0 — public test key.
     const TEST_KEY: &str =
