@@ -83,7 +83,7 @@ fn main() -> anyhow::Result<()> {
     cli::init_tracing();
     let config = E2eConfig::parse();
     let upstream = config.upstream()?;
-    cli::serve(config.notary, Some(upstream))
+    config.notary.serve(Some(upstream))
 }
 
 #[cfg(test)]

@@ -71,12 +71,19 @@ impl NotaryState {
     }
 }
 
-/// The attestation as one WebSocket message: the framing `write_msg` puts on
-/// the TCP wire, so a browser and a Rust prover read the same bytes.
-pub(super) async fn attestation_frame(attestation: &AttestationWire) -> Result<Vec<u8>> {
-    let mut frame = Vec::new();
-    write_msg(&mut frame, attestation).await?;
-    Ok(frame)
+/// The attestation as one WebSocket message.
+pub(super) trait Framed {
+    /// The framing `write_msg` puts on the TCP wire, so a browser and a Rust
+    /// prover read the same bytes.
+    async fn frame(&self) -> Result<Vec<u8>>;
+}
+
+impl Framed for AttestationWire {
+    async fn frame(&self) -> Result<Vec<u8>> {
+        let mut frame = Vec::new();
+        write_msg(&mut frame, self).await?;
+        Ok(frame)
+    }
 }
 
 #[cfg(test)]
@@ -84,24 +91,33 @@ mod tests {
     #[tokio::test]
     async fn attestation_is_one_length_prefixed_frame_then_eof() {
         use libid_transcript::read_msg;
+        use serde::Deserialize;
         use tokio::io::AsyncReadExt;
 
         use super::{
-            attestation_frame,
             AttestationWire,
+            Framed as _,
         };
 
-        let frame = attestation_frame(&AttestationWire {
+        /// The names and shapes that a prover reads.
+        #[derive(Deserialize)]
+        struct Read {
+            attested_data: Vec<u8>,
+            notary_signature: Vec<u8>,
+        }
+
+        let frame = AttestationWire {
             attested_data: vec![1, 2, 3],
             notary_signature: vec![4; 65],
-        })
+        }
+        .frame()
         .await
         .unwrap();
         let mut browser = frame.as_slice();
 
-        let frame: serde_json::Value = read_msg(&mut browser).await.unwrap();
-        assert_eq!(frame["attested_data"], serde_json::json!([1, 2, 3]));
-        assert_eq!(frame["notary_signature"].as_array().unwrap().len(), 65);
+        let read: Read = read_msg(&mut browser).await.unwrap();
+        assert_eq!(read.attested_data, [1, 2, 3]);
+        assert_eq!(read.notary_signature, [4; 65]);
         assert_eq!(browser.read(&mut [0]).await.unwrap(), 0);
     }
 }

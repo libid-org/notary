@@ -3,6 +3,10 @@
 //! the release binary and the one the e2e suite runs, so a signal is handled
 //! the same way in both.
 
+use tokio::runtime::Builder;
+#[cfg(unix)]
+use tokio::signal::unix::Signal;
+
 use crate::{
     server::{
         self,
@@ -21,41 +25,40 @@ pub fn init_tracing() {
         .init();
 }
 
-/// Run the notary until the first stop signal, then drain; a second signal
-/// while draining exits at once, still successfully -- nothing failed.
-pub fn serve(
-    config: NotaryServerConfig,
-    upstream: Option<Upstream>,
-) -> anyhow::Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let handle = server::run_with(config, upstream).await?;
-            tracing::info!(
-                mpc = ?handle.local_addr(),
-                ws = ?handle.ws_local_addr(),
-                "Notary server up"
-            );
-            let mut signals = StopSignals::new()?;
-            let signal = signals.next().await;
-            tracing::info!(signal, "stop requested; draining");
-            tokio::select! {
-                () = handle.drain() => {}
-                signal = signals.next() => {
-                    tracing::info!(signal, "second signal: stopping without waiting");
-                    handle.shutdown();
+impl NotaryServerConfig {
+    /// Run a notary with it until the first stop signal, then drain; a second signal
+    /// while draining exits at once, still successfully -- nothing failed.
+    pub fn serve(self, upstream: Option<Upstream>) -> anyhow::Result<()> {
+        Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let handle = server::run_with(self, upstream).await?;
+                tracing::info!(
+                    mpc = ?handle.local_addr(),
+                    ws = ?handle.ws_local_addr(),
+                    "Notary server up"
+                );
+                let mut signals = StopSignals::new()?;
+                let signal = signals.next().await;
+                tracing::info!(signal, "stop requested; draining");
+                tokio::select! {
+                    () = handle.drain() => {}
+                    signal = signals.next() => {
+                        tracing::info!(signal, "second signal: stopping without waiting");
+                        handle.shutdown();
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            })
+    }
 }
 
 struct StopSignals {
     #[cfg(unix)]
-    sigint: tokio::signal::unix::Signal,
+    sigint: Signal,
     #[cfg(unix)]
-    sigterm: tokio::signal::unix::Signal,
+    sigterm: Signal,
 }
 
 impl StopSignals {
@@ -82,8 +85,8 @@ impl StopSignals {
         #[cfg(unix)]
         {
             tokio::select! {
-                () = received(&mut self.sigint) => "SIGINT",
-                () = received(&mut self.sigterm) => "SIGTERM",
+                () = self.sigint.delivered() => "SIGINT",
+                () = self.sigterm.delivered() => "SIGTERM",
             }
         }
         #[cfg(not(unix))]
@@ -94,12 +97,19 @@ impl StopSignals {
     }
 }
 
-/// One delivery of `signal`. A stream that can deliver no more is not a
-/// signal: it pends, so the other stream still decides.
 #[cfg(unix)]
-async fn received(signal: &mut tokio::signal::unix::Signal) {
-    match signal.recv().await {
-        Some(()) => {}
-        None => std::future::pending().await,
+trait Delivered {
+    /// One delivery of the signal. A stream that can deliver no more is not a
+    /// signal: it pends, so the other stream still decides.
+    async fn delivered(&mut self);
+}
+
+#[cfg(unix)]
+impl Delivered for Signal {
+    async fn delivered(&mut self) {
+        match self.recv().await {
+            Some(()) => {}
+            None => std::future::pending().await,
+        }
     }
 }
