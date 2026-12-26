@@ -144,10 +144,7 @@ mod tests {
             TcpListener,
             TcpSocket,
         },
-        time::{
-            timeout,
-            Instant,
-        },
+        time::Instant,
     };
 
     use super::*;
