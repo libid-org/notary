@@ -909,7 +909,10 @@ mod tests {
             StreamExt,
         };
         use libid_signer::SignerSource;
-        use libid_transcript::read_msg;
+        use libid_transcript::{
+            read_msg,
+            AttestationWire,
+        };
         use tlsn_sdk_core::{
             HttpRequest,
             ProverConfig,

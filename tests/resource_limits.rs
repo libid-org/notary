@@ -15,12 +15,9 @@ use std::{
     num::NonZeroUsize,
     time::Duration,
 };
-use tokio::{
-    net::TcpStream,
-    time::{
-        sleep,
-        timeout,
-    },
+use tokio::time::{
+    sleep,
+    timeout,
 };
 use tungstenite::{
     http::Request,
@@ -28,10 +25,7 @@ use tungstenite::{
 };
 
 use clap::Parser;
-use futures_util::{
-    SinkExt,
-    StreamExt,
-};
+use futures_util::SinkExt;
 use notary::{
     config::ClientIpHeader,
     limits::{
