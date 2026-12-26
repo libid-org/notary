@@ -416,12 +416,8 @@ mod tests {
         sync::{
             oneshot,
             watch,
-            watch::Sender,
         },
-        time::{
-            sleep,
-            timeout,
-        },
+        time::sleep,
     };
 
     use super::*;
@@ -762,7 +758,7 @@ mod tests {
     /// nothing, for good. Those made once it speaks again work.
     struct Line {
         url: String,
-        silent: Sender<bool>,
+        silent: watch::Sender<bool>,
     }
 
     impl Line {

@@ -1097,7 +1097,7 @@ mod tests {
         let declared_len =
             u32::from_be_bytes(attestation_frame[..4].try_into().unwrap()) as usize;
         assert_eq!(declared_len, attestation_frame.len() - 4);
-        serde_json::from_slice::<super::AttestationWire>(&attestation_frame[4..])
+        serde_json::from_slice::<AttestationWire>(&attestation_frame[4..])
             .expect("the final WebSocket message is not an attestation");
 
         notary_task.abort();
@@ -1188,7 +1188,7 @@ mod tests {
             assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
             // TCP succeeded and ClientHello arrived, but no ServerHello follows.
         });
-        let (client, server) = duplex(super::RELAY_PIPE_BYTES);
+        let (client, server) = duplex(RELAY_PIPE_BYTES);
         let server_task = tokio::spawn(async move {
             state
                 .run_proxy_verifier_session(server, &super::DataCap::new(100_000))
@@ -1227,7 +1227,7 @@ mod tests {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut state = super::NotaryState::for_tests(test_signer().await);
         state.proxy_server_addr = Some(target.local_addr().unwrap());
-        let (client, server) = duplex(super::RELAY_PIPE_BYTES);
+        let (client, server) = duplex(RELAY_PIPE_BYTES);
         let server_task = tokio::spawn(async move {
             state
                 .run_proxy_verifier_session(server, &super::DataCap::new(100_000))
