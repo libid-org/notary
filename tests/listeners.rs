@@ -20,10 +20,7 @@ use std::{
 };
 
 use clap::Parser;
-use futures_util::{
-    SinkExt,
-    StreamExt,
-};
+use futures_util::SinkExt;
 use notary::{
     server,
     NotaryServerConfig,
