@@ -26,8 +26,9 @@ pub fn init_tracing() {
 }
 
 impl NotaryServerConfig {
-    /// Run a notary with it until the first stop signal, then drain; a second signal
-    /// while draining exits at once, still successfully -- nothing failed.
+    /// Run a notary with this configuration until the first stop signal, then
+    /// drain; a second signal while draining exits at once, still successfully
+    /// -- nothing failed.
     pub fn serve(self, upstream: Option<Upstream>) -> anyhow::Result<()> {
         Builder::new_multi_thread()
             .enable_all()
@@ -97,6 +98,7 @@ impl StopSignals {
     }
 }
 
+/// A stream of one stop signal.
 #[cfg(unix)]
 trait Delivered {
     /// One delivery of the signal. A stream that can deliver no more is not a
