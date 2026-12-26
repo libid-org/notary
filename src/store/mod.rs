@@ -406,6 +406,7 @@ impl fmt::Display for PostgresUrl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::sleep;
 
     #[test]
     fn a_password_is_redacted_and_the_rest_kept() {
@@ -598,7 +599,7 @@ mod tests {
         let live = fresh_client();
         store.try_lease(&live, 1, long).await?.expect("long lease");
         store.charge(&live, Dimension::Bytes, 10, &hour).await?;
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        sleep(Duration::from_millis(1200)).await;
         assert!(store.sweep().await? >= 4);
         assert!(
             store.try_lease(&live, 1, long).await?.is_none(),

@@ -317,6 +317,7 @@ mod tests {
     };
 
     use tokio::io::{
+        duplex,
         AsyncRead,
         AsyncReadExt,
         AsyncWrite,
@@ -374,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn capped_io_counts_both_directions_and_fails_on_the_crossing_call() {
         let cap = DataCap::new(10);
-        let (near, mut far) = tokio::io::duplex(64);
+        let (near, mut far) = duplex(64);
         let mut capped = CappedIo::new(near, cap.clone());
 
         capped.write_all(&[1; 6]).await.unwrap();
@@ -401,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn capped_io_fails_on_the_crossing_write_and_counts_it() {
         let cap = DataCap::new(10);
-        let (near, far) = tokio::io::duplex(64);
+        let (near, far) = duplex(64);
         let mut capped = CappedIo::new(near, cap.clone());
 
         capped.write_all(&[1; 6]).await.unwrap();
@@ -420,7 +421,7 @@ mod tests {
     async fn capped_io_charges_only_what_the_inner_accepted() {
         let cap = DataCap::new(100);
         // A duplex of four takes four bytes of a ten-byte write.
-        let (near, far) = tokio::io::duplex(4);
+        let (near, far) = duplex(4);
         let mut capped = CappedIo::new(near, cap.clone());
 
         let written = capped.write(&[7; 10]).await.unwrap();
@@ -477,7 +478,7 @@ mod tests {
         assert_eq!(cap.used(), 0, "a failed operation relayed nothing");
 
         let cap = DataCap::new(10);
-        let (near, far) = tokio::io::duplex(64);
+        let (near, far) = duplex(64);
         drop(far);
         let mut capped = CappedIo::new(near, cap.clone());
         assert_eq!(capped.read(&mut buf).await.unwrap(), 0, "end of stream");
@@ -487,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn capped_io_flush_and_shutdown_pass_through_even_past_the_cap() {
         let cap = DataCap::new(2);
-        let (near, mut far) = tokio::io::duplex(64);
+        let (near, mut far) = duplex(64);
         let mut capped = CappedIo::new(near, cap.clone());
 
         assert!(capped.write_all(&[1; 3]).await.is_err());
@@ -511,7 +512,7 @@ mod tests {
 
     #[tokio::test]
     async fn peeked_io_replays_the_first_byte_then_reads_the_rest() {
-        let (mut client, server) = tokio::io::duplex(64);
+        let (mut client, server) = duplex(64);
         client.write_all(b"ello").await.unwrap();
 
         let mut peeked = PeekedIo::new(b"h".to_vec(), server);
@@ -523,7 +524,7 @@ mod tests {
 
     #[tokio::test]
     async fn peeked_io_replays_a_prefix_longer_than_one_read() {
-        let (client, server) = tokio::io::duplex(64);
+        let (client, server) = duplex(64);
         drop(client);
 
         let mut peeked = PeekedIo::new(b"abcd".to_vec(), server);

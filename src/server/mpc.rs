@@ -12,8 +12,13 @@ use std::{
 use libid_transcript::write_msg;
 use tlsn::connection::ServerName;
 use tokio::{
-    io::AsyncReadExt,
+    io::{
+        AsyncRead,
+        AsyncReadExt,
+        AsyncWrite,
+    },
     sync::TryAcquireError,
+    time::timeout,
 };
 
 use super::NotaryState;
@@ -29,7 +34,7 @@ impl NotaryState {
     /// TCP client (Rust backend prover) — uses the full custom wire protocol.
     pub(super) async fn handle_tcp_prover<T>(&self, socket: T) -> Result<()>
     where
-        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+        T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
     {
         // The slot is taken on the first byte, not on accept: an open socket
         // that sends nothing would otherwise hold it for the connection deadline.
@@ -54,7 +59,7 @@ impl NotaryState {
         let shutting_down = || Error::NotaryServer {
             detail: "notary is shutting down; not starting a session".into(),
         };
-        tokio::time::timeout(deadline, async {
+        timeout(deadline, async {
             let slots = Arc::clone(&self.mpc_sessions);
             let slot = match slots.clone().try_acquire_owned() {
                 Ok(slot) => slot,
@@ -83,7 +88,7 @@ impl NotaryState {
 
     async fn handle_notary_session<T>(&self, socket: T) -> Result<()>
     where
-        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+        T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
     {
         let result = libid_tlsn::verifier(socket).await?;
         self.handle_verified_session(result).await
@@ -94,7 +99,7 @@ impl NotaryState {
         result: libid_tlsn::VerifierResult<T>,
     ) -> Result<()>
     where
-        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin + 'static,
+        T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
     {
         let transcript = &result.partial_transcript;
         tracing::info!(
@@ -133,10 +138,10 @@ impl NotaryState {
 /// into it and the session sees the stream it would have seen.
 async fn await_session_start<T>(mut socket: T, deadline: Duration) -> Result<PeekedIo<T>>
 where
-    T: tokio::io::AsyncRead + Unpin,
+    T: AsyncRead + Unpin,
 {
     let mut first = [0u8; 1];
-    let read = tokio::time::timeout(deadline, socket.read(&mut first))
+    let read = timeout(deadline, socket.read(&mut first))
         .await
         .map_err(|_| Error::NotaryServer {
             detail: format!(
@@ -157,7 +162,18 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::server::tests::ONE_SESSION_AT_A_TIME;
+    use crate::{
+        limits::RELAY_PIPE_BYTES,
+        server::tests::ONE_SESSION_AT_A_TIME,
+    };
+    use tokio::{
+        io::duplex,
+        time,
+        time::{
+            sleep,
+            timeout,
+        },
+    };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mpc_protocol_returns_attestation_on_the_recovered_socket() {
@@ -208,8 +224,8 @@ mod tests {
         let expected_pubkey = signer.compressed_public_key().to_vec();
         let state = NotaryState::for_tests(signer);
 
-        let (prover_io, notary_io) = tokio::io::duplex(2 << 23);
-        let (target_io, fixture_io) = tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
+        let (prover_io, notary_io) = duplex(2 << 23);
+        let (target_io, fixture_io) = duplex(RELAY_PIPE_BYTES);
         let fixture_task = tokio::spawn(async move {
             tlsn_server_fixture::bind(fixture_io.compat())
                 .await
@@ -307,7 +323,7 @@ mod tests {
             assert_eq!(io.read(&mut [0]).await.unwrap(), 0);
         };
 
-        tokio::time::timeout(Duration::from_secs(60), protocol)
+        timeout(Duration::from_secs(60), protocol)
             .await
             .expect("local MPC smoke timed out");
         notary_task.await.unwrap();
@@ -339,16 +355,16 @@ mod tests {
         let slots = state.mpc_sessions.available_permits();
 
         // The client half stays open and never writes a byte.
-        let (client, server) = tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
+        let (client, server) = duplex(RELAY_PIPE_BYTES);
 
-        let started = tokio::time::Instant::now();
+        let started = time::Instant::now();
         let connection = {
             let state = state.clone();
             tokio::spawn(async move { state.handle_tcp_prover(server).await })
         };
 
         // A moment in: the connection is alive and still holds nothing.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        sleep(Duration::from_secs(1)).await;
         assert!(!connection.is_finished(), "the connection failed too early");
         assert_eq!(
             state.mpc_sessions.available_permits(),
@@ -417,10 +433,16 @@ mod tests {
         };
         use tokio::{
             io::{
+                duplex,
                 AsyncWriteExt,
                 DuplexStream,
             },
             sync::Semaphore,
+            time,
+            time::{
+                sleep,
+                timeout,
+            },
         };
         use tokio_util::compat::{
             FuturesAsyncReadCompatExt,
@@ -431,9 +453,12 @@ mod tests {
             NotaryState,
             Result,
         };
-        use crate::server::tests::{
-            test_signer,
-            ONE_SESSION_AT_A_TIME,
+        use crate::{
+            limits::RELAY_PIPE_BYTES,
+            server::tests::{
+                test_signer,
+                ONE_SESSION_AT_A_TIME,
+            },
         };
 
         /// The notary's half of an MPC-TLS session against the test fixture:
@@ -497,25 +522,23 @@ mod tests {
 
             // A holds the only slot: it sent the byte that starts a session,
             // then said nothing more. Connecting alone would take no slot.
-            let (mut a_client, a_server) =
-                tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
+            let (mut a_client, a_server) = duplex(RELAY_PIPE_BYTES);
             let a_state = state.clone();
             let a_task =
                 tokio::spawn(async move { a_state.handle_tcp_prover(a_server).await });
             a_client.write_all(b"\x00").await.unwrap();
             let slot_taken = async {
                 while state.mpc_sessions.available_permits() != 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    sleep(Duration::from_millis(5)).await;
                 }
             };
-            tokio::time::timeout(Duration::from_secs(5), slot_taken)
+            timeout(Duration::from_secs(5), slot_taken)
                 .await
                 .expect("the stalled client never took the slot");
 
             // B: a real prover, whose notary side goes through the queue.
-            let (prover_io, notary_io) = tokio::io::duplex(2 << 23);
-            let (target_io, fixture_io) =
-                tokio::io::duplex(crate::limits::RELAY_PIPE_BYTES);
+            let (prover_io, notary_io) = duplex(2 << 23);
+            let (target_io, fixture_io) = duplex(RELAY_PIPE_BYTES);
             let fixture_task = tokio::spawn(async move {
                 tlsn_server_fixture::bind(fixture_io.compat())
                     .await
@@ -547,9 +570,7 @@ mod tests {
             // Queued: B's setup neither completes nor fails while A holds the
             // slot, and B's session has not started.
             assert!(
-                tokio::time::timeout(Duration::from_secs(1), &mut setup)
-                    .await
-                    .is_err(),
+                timeout(Duration::from_secs(1), &mut setup).await.is_err(),
                 "B ran, or was refused, while A held the only slot"
             );
             assert!(!b_started.load(Ordering::SeqCst), "B started before A left");
@@ -558,13 +579,13 @@ mod tests {
             // A goes away: its verifier fails fast on the dead socket and the
             // slot is released. B, still on the same connection, proceeds.
             drop(a_client);
-            let a_outcome = tokio::time::timeout(Duration::from_secs(5), a_task)
+            let a_outcome = timeout(Duration::from_secs(5), a_task)
                 .await
                 .expect("the stalled client did not release the slot")
                 .unwrap();
             assert!(a_outcome.is_err(), "a stalled client cannot have succeeded");
 
-            tokio::time::timeout(Duration::from_secs(60), &mut setup)
+            timeout(Duration::from_secs(60), &mut setup)
                 .await
                 .expect("the queued prover never set up after the slot freed")
                 .unwrap();
@@ -604,7 +625,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(recovered.to_encoded_point(true).as_bytes(), expected_pubkey);
             };
-            tokio::time::timeout(Duration::from_secs(60), protocol)
+            timeout(Duration::from_secs(60), protocol)
                 .await
                 .expect("the queued prover never finished after the slot freed");
             b_task.await.unwrap().expect("the queued session failed");
@@ -624,7 +645,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let started = tokio::time::Instant::now();
+            let started = time::Instant::now();
             let err = state
                 .with_mpc_slot(async { Ok(()) })
                 .await
@@ -650,11 +671,11 @@ mod tests {
             let queued = tokio::spawn(async move {
                 queued_state.with_mpc_slot(async { Ok(()) }).await
             });
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(50)).await;
             assert!(!queued.is_finished(), "the prover was not queued");
 
             state.mpc_sessions.close();
-            let err = tokio::time::timeout(Duration::from_secs(1), queued)
+            let err = timeout(Duration::from_secs(1), queued)
                 .await
                 .expect("the queued prover did not drain on shutdown")
                 .unwrap()

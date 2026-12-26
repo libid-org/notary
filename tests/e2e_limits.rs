@@ -19,6 +19,10 @@
 
 mod common;
 
+use notary::limits::{
+    RELAY_PIPE_BYTES,
+    RELAY_READ_BYTES,
+};
 use std::{
     io::Read,
     net::SocketAddr,
@@ -45,6 +49,7 @@ use futures_util::{
     StreamExt,
 };
 use libid_transcript::{
+    ceremony::Layout,
     read_msg,
     AttestationWire,
 };
@@ -64,7 +69,10 @@ use tlsn_server_fixture_certs::{
     SERVER_DOMAIN,
 };
 use tokio::{
+    io,
     io::{
+        copy_bidirectional,
+        duplex,
         AsyncReadExt,
         AsyncWriteExt,
     },
@@ -72,7 +80,13 @@ use tokio::{
         TcpListener,
         TcpStream,
     },
+    sync,
     task::JoinHandle,
+    time::{
+        sleep,
+        timeout,
+        Instant,
+    },
 };
 use tokio_tungstenite::{
     connect_async,
@@ -94,15 +108,14 @@ const TEST_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7b
 const TEST_PUBKEY: &str =
     "038318535b54105d4a7aae60c08fc45f9687181b4fdfc625bd1a753fa7397fed75";
 
-type Socket = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 /// The headers an upgrade carries, as the load balancer would set them.
 type Headers<'a> = &'a [(&'static str, &'a str)];
 
 /// One test at a time; see the module docs.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: sync::Mutex<()> = sync::Mutex::const_new(());
 
 // ─── The lab: the database, the fixture, and the notaries ───────────────────
 
@@ -128,7 +141,7 @@ fn pg_url() -> Option<String> {
 struct Lab {
     /// The serialising lock, released last in `Drop`, after the lab's own
     /// cleanup, so the next lab starts on a quiet database.
-    turn: Option<tokio::sync::MutexGuard<'static, ()>>,
+    turn: Option<sync::MutexGuard<'static, ()>>,
     pg_url: String,
     pool: PgPool,
     fixture: Fixture,
@@ -328,10 +341,10 @@ impl Notary {
                 if self.child.try_wait().unwrap().is_some() {
                     return Err(self.output());
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                sleep(Duration::from_millis(50)).await;
             }
         };
-        match tokio::time::timeout(Duration::from_secs(20), up).await {
+        match timeout(Duration::from_secs(20), up).await {
             Ok(result) => result,
             Err(_) => {
                 let label = self.label.clone();
@@ -350,14 +363,12 @@ impl Notary {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     return status;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(within, exited)
-            .await
-            .unwrap_or_else(|_| {
-                panic!("notary {} did not exit within {within:?}", self.label)
-            })
+        timeout(within, exited).await.unwrap_or_else(|_| {
+            panic!("notary {} did not exit within {within:?}", self.label)
+        })
     }
 
     /// Kill the process if it is still running, reap it, and return
@@ -486,7 +497,7 @@ async fn held_session(url: &str, headers: Headers<'_>) -> Result<Socket, Refused
 
 /// The close code and reason the notary ended a session with.
 async fn close_reason(socket: &mut Socket) -> (u16, String) {
-    let next = tokio::time::timeout(Duration::from_secs(5), socket.next())
+    let next = timeout(Duration::from_secs(5), socket.next())
         .await
         .expect("the notary never answered");
     match next {
@@ -508,7 +519,7 @@ async fn holds(socket: &mut Socket, wait: Duration) -> bool {
             }
         }
     };
-    tokio::time::timeout(wait, closed).await.is_err()
+    timeout(wait, closed).await.is_err()
 }
 
 /// A held session the notary has admitted: not closed within 300 ms.
@@ -563,16 +574,16 @@ async fn session_of(socket: Socket, response_bytes: usize) -> Outcome {
         .build()
         .unwrap();
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (browser_io, pump_io) = tokio::io::duplex(notary::limits::RELAY_PIPE_BYTES);
+    let (browser_io, pump_io) = duplex(RELAY_PIPE_BYTES);
     let wire = Arc::new(AtomicU64::new(0));
     let pump_wire = Arc::clone(&wire);
     let pump = tokio::spawn(async move {
-        let (mut pipe_reader, mut pipe_writer) = tokio::io::split(pump_io);
+        let (mut pipe_reader, mut pipe_writer) = io::split(pump_io);
         // Browser -> notary, its own task so its end does not stop the
         // read of the attestation and close that follow.
         let out_wire = Arc::clone(&pump_wire);
         let outbound = tokio::spawn(async move {
-            let mut buf = vec![0u8; notary::limits::RELAY_READ_BYTES];
+            let mut buf = vec![0u8; RELAY_READ_BYTES];
             loop {
                 match pipe_reader.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
@@ -655,10 +666,10 @@ async fn session_of(socket: Socket, response_bytes: usize) -> Outcome {
             .map_err(|e| format!("attestation frame: {e}"))?;
         Ok::<_, String>(attestation)
     };
-    let result = tokio::time::timeout(Duration::from_secs(30), session).await;
+    let result = timeout(Duration::from_secs(30), session).await;
     // The prover is done; browser_io is dropped, so the pump's inbound half
     // sees the notary's close and returns.
-    let close = tokio::time::timeout(Duration::from_secs(5), pump)
+    let close = timeout(Duration::from_secs(5), pump)
         .await
         .expect("the notary never closed the socket")
         .expect("the pump task");
@@ -739,16 +750,13 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Option<T>>,
 {
-    let deadline = tokio::time::Instant::now() + within;
+    let deadline = Instant::now() + within;
     loop {
         if let Some(value) = check().await {
             return value;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "not within {within:?}: {what}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(Instant::now() < deadline, "not within {within:?}: {what}");
+        sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -798,7 +806,7 @@ impl Forwarder {
                 let upstream = upstream.clone();
                 let task = tokio::spawn(async move {
                     if let Ok(mut up) = TcpStream::connect(upstream).await {
-                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                        let _ = copy_bidirectional(&mut down, &mut up).await;
                     }
                 });
                 connections.lock().unwrap().push(task);
@@ -944,7 +952,7 @@ async fn an_mpc_session_completes_on_the_real_binary() {
     let Some(lab) = Lab::open().await else { return };
     let notary = lab.spawn("mpc", &[]).await;
 
-    let socket = tokio::net::TcpStream::connect(("127.0.0.1", notary.mpc_port()))
+    let socket = TcpStream::connect(("127.0.0.1", notary.mpc_port()))
         .await
         .expect("MPC connect");
     let request = libid_tlsn::HttpRequest::builder()
@@ -956,7 +964,7 @@ async fn an_mpc_session_completes_on_the_real_binary() {
         .header("User-Agent", "notary-e2e")
         .body(libid_tlsn::HttpBody::new(libid_tlsn::Bytes::new()))
         .unwrap();
-    let whole = |bytes: &[u8]| libid_transcript::ceremony::Layout {
+    let whole = |bytes: &[u8]| Layout {
         reveal: std::iter::once(0..bytes.len()).collect(),
         commit: Vec::new(),
     };
@@ -980,7 +988,7 @@ async fn an_mpc_session_completes_on_the_real_binary() {
             read_msg(&mut io).await.expect("the attestation frame");
         attestation
     };
-    let attestation = tokio::time::timeout(Duration::from_secs(180), session)
+    let attestation = timeout(Duration::from_secs(180), session)
         .await
         .expect("MPC-TLS took longer than three minutes");
 
@@ -1037,7 +1045,7 @@ async fn a_session_over_the_data_cap_is_cut_on_the_real_binary() {
     let charged = until_charged(&lab.pool, &client, 0).await;
     assert!(charged >= CAP as i64, "charged {charged}, cap {CAP}");
     assert!(
-        charged <= (CAP + 2 * notary::limits::RELAY_READ_BYTES) as i64,
+        charged <= (CAP + 2 * RELAY_READ_BYTES) as i64,
         "charged {charged}: more than one read past the cap"
     );
 }
@@ -1361,7 +1369,7 @@ async fn a_session_started_before_sigterm_completes() {
         .await
         .expect("admitted");
     let running = tokio::spawn(session(socket));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    sleep(Duration::from_millis(100)).await;
     notary.signal(libc::SIGTERM);
 
     // The drain is observable while the session runs: the health check

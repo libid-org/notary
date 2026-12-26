@@ -29,6 +29,10 @@ use tokio::{
         AsyncWriteExt,
     },
     net::TcpStream,
+    time::{
+        sleep,
+        timeout,
+    },
 };
 use tokio_tungstenite::{
     connect_async,
@@ -46,9 +50,8 @@ const TEST_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7b
 /// The real binary.
 const NOTARY: &str = env!("CARGO_BIN_EXE_notary");
 
-type Socket = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 /// The CLI as `main` parses it, on top of the signing key alone.
 fn parse(args: &[&str]) -> NotaryServerConfig {
@@ -99,7 +102,7 @@ async fn holds(socket: &mut Socket, wait: Duration) -> bool {
             }
         }
     };
-    tokio::time::timeout(wait, closed).await.is_err()
+    timeout(wait, closed).await.is_err()
 }
 
 /// How an upgrade was refused, as the browser sees it.
@@ -308,7 +311,7 @@ async fn healthcheck_is_ok_with_and_without_the_internal_route() {
 /// open after `wait` fails the test.
 async fn until_closed(socket: &mut TcpStream, wait: Duration) -> String {
     let mut received = Vec::new();
-    tokio::time::timeout(wait, socket.read_to_end(&mut received))
+    timeout(wait, socket.read_to_end(&mut received))
         .await
         .expect("the server must close the connection")
         .unwrap();
@@ -461,10 +464,10 @@ async fn until_up(notary: &mut Spawned, port: u16) -> Result<(), String> {
             if notary.child.try_wait().unwrap().is_some() {
                 return Err(notary.stderr());
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(50)).await;
         }
     };
-    match tokio::time::timeout(Duration::from_secs(20), up).await {
+    match timeout(Duration::from_secs(20), up).await {
         Ok(result) => result,
         Err(_) => panic!(
             "the notary never answered its health check:\n{}",
@@ -487,7 +490,7 @@ async fn health(port: u16) -> Option<u16> {
 async fn until_draining(port: u16) {
     let draining = async {
         while health(port).await != Some(503) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
         let body: serde_json::Value = reqwest::Client::new()
             .get(format!("http://127.0.0.1:{port}/healthcheck"))
@@ -499,7 +502,7 @@ async fn until_draining(port: u16) {
             .unwrap();
         assert_eq!(body["status"], "draining");
     };
-    tokio::time::timeout(Duration::from_secs(2), draining)
+    timeout(Duration::from_secs(2), draining)
         .await
         .expect("the health check did not flip to 503 within 2s of SIGTERM");
 }
@@ -520,10 +523,10 @@ async fn exit_status(notary: &mut Spawned, within: Duration) -> std::process::Ex
             if let Some(status) = notary.child.try_wait().unwrap() {
                 return status;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(within, exited)
+    timeout(within, exited)
         .await
         .unwrap_or_else(|_| panic!("the notary did not exit within {within:?}"))
 }
@@ -548,14 +551,14 @@ async fn sigterm_drains_then_exits_zero(last: Last) {
     // where it counts: the browser's first frame, the prover's first byte.
     let mut public = Some(ws_session(&ports.public(), Some("203.0.113.7")).await);
     let mut internal = Some(ws_session(&ports.internal(), None).await);
-    let mut mpc = tokio::net::TcpStream::connect(("127.0.0.1", ports.mpc))
+    let mut mpc = TcpStream::connect(("127.0.0.1", ports.mpc))
         .await
         .expect("MPC connect");
     mpc.write_all(b"\x16")
         .await
         .expect("the prover's first byte");
     let mut mpc = Some(mpc);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    sleep(Duration::from_millis(100)).await;
 
     notary.signal(libc::SIGTERM);
     until_draining(ports.public).await;
@@ -598,7 +601,7 @@ async fn sigterm_drains_then_exits_zero(last: Last) {
             end(which);
         }
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    sleep(Duration::from_millis(500)).await;
     assert!(
         notary.child.try_wait().unwrap().is_none(),
         "the notary exited with a {last:?} session still in flight"
@@ -634,7 +637,7 @@ async fn a_second_sigterm_exits_zero_without_waiting() {
 
     notary.signal(libc::SIGTERM);
     until_draining(ports.public).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    sleep(Duration::from_millis(300)).await;
     assert!(
         notary.child.try_wait().unwrap().is_none(),
         "one SIGTERM must wait for the session in flight"
@@ -672,7 +675,7 @@ async fn a_failed_accept_is_tried_again_after_a_pause() {
                 .expect("MPC connect"),
         );
     }
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    sleep(Duration::from_millis(2500)).await;
     let log = notary.stderr();
     let failed = log.matches("TCP accept failed").count();
     assert!((1..=4).contains(&failed), "{failed} failed accepts in 2.5s");

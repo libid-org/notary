@@ -17,6 +17,7 @@ use notary::{
     NotaryServerConfig,
     NotaryServerHandle,
 };
+use tokio::net::TcpListener;
 
 /// How many free ports are tried before the start is given up on.
 pub const TRIES: usize = 16;
@@ -25,7 +26,7 @@ pub const TRIES: usize = 16;
 /// learn a free port number. The number is free now, not at the server's
 /// bind; see [`start_server`].
 pub async fn free_port() -> u16 {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     l.local_addr().unwrap().port()
 }
 

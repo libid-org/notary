@@ -10,7 +10,17 @@ use std::{
     num::NonZeroUsize,
     time::Duration,
 };
-use tungstenite::protocol::frame::coding::CloseCode;
+use tokio::{
+    net::TcpStream,
+    time::{
+        sleep,
+        timeout,
+    },
+};
+use tungstenite::{
+    http::Request,
+    protocol::frame::coding::CloseCode,
+};
 
 use clap::Parser;
 use futures_util::{
@@ -19,7 +29,10 @@ use futures_util::{
 };
 use notary::{
     config::ClientIpHeader,
-    limits::Concurrency,
+    limits::{
+        Concurrency,
+        DEFAULT_MAX_SESSIONS,
+    },
     store::WindowLimits,
     NotaryServerConfig,
 };
@@ -36,9 +49,8 @@ use tokio_tungstenite::{
 /// anvil #0 — public test key.
 const TEST_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
-type Socket = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 /// Parse the CLI as `main` does, on top of the arguments a bare start needs.
 fn parse(extra: &[&str]) -> Result<NotaryServerConfig, clap::Error> {
@@ -62,7 +74,7 @@ fn nz(n: usize) -> NonZeroUsize {
 #[test]
 fn every_limit_has_a_default() {
     let config = parse(&[]).unwrap();
-    assert_eq!(config.max_sessions, notary::limits::DEFAULT_MAX_SESSIONS);
+    assert_eq!(config.max_sessions, DEFAULT_MAX_SESSIONS);
     assert_eq!(config.proxy_max_bytes, 10_000_000);
     assert_eq!(config.mpc_max_sessions, Concurrency::PerCore(nz(4)));
     assert_eq!(config.connection_deadline_secs, 300);
@@ -82,10 +94,7 @@ fn every_limit_has_a_default() {
     );
     assert_eq!(config.ws_port, 7048);
     assert!(!config.internal_proxy_route);
-    assert_eq!(
-        config.internal_max_sessions,
-        notary::limits::DEFAULT_MAX_SESSIONS
-    );
+    assert_eq!(config.internal_max_sessions, DEFAULT_MAX_SESSIONS);
     assert_eq!(
         config.per_ip_upgrades,
         "10/1m,60/30m,100/1h".parse::<WindowLimits>().unwrap()
@@ -188,11 +197,7 @@ const A_CLIENT: &str = "203.0.113.7";
 
 /// The upgrade request for `url` with `header` set to `value`, the way the
 /// load balancer names the client.
-fn upgrade_with(
-    url: &str,
-    header: &'static str,
-    value: &str,
-) -> tungstenite::http::Request<()> {
+fn upgrade_with(url: &str, header: &'static str, value: &str) -> Request<()> {
     let mut request = url.into_client_request().unwrap();
     request
         .headers_mut()
@@ -201,7 +206,7 @@ fn upgrade_with(
 }
 
 /// The upgrade request for `url` naming `client` in `X-Forwarded-For`.
-fn upgrade_from(url: &str, client: &str) -> tungstenite::http::Request<()> {
+fn upgrade_from(url: &str, client: &str) -> Request<()> {
     upgrade_with(url, "x-forwarded-for", client)
 }
 
@@ -300,10 +305,10 @@ async fn proxy_upgrade_past_max_sessions_is_refused_with_503() {
             if connect_async(upgrade_from(&url, A_CLIENT)).await.is_ok() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), reopened)
+    timeout(Duration::from_secs(5), reopened)
         .await
         .expect("the slot was not released after the holder went away");
 
@@ -369,10 +374,10 @@ async fn until_refused(url: &str) -> tungstenite::Error {
                 Err(error) => return error,
                 Ok((socket, _)) => drop(socket),
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), refused)
+    timeout(Duration::from_secs(5), refused)
         .await
         .expect("the session cap never refused an upgrade")
 }
@@ -400,7 +405,7 @@ async fn session_from(url: &str, client: &str) -> Result<Socket, tungstenite::Er
 
 /// The close code and reason the notary ended a session with.
 async fn close_reason(socket: &mut Socket) -> (u16, String) {
-    let next = tokio::time::timeout(Duration::from_secs(5), socket.next())
+    let next = timeout(Duration::from_secs(5), socket.next())
         .await
         .expect("the notary never answered");
     match next {
@@ -422,7 +427,7 @@ async fn holds(socket: &mut Socket, wait: Duration) -> bool {
             }
         }
     };
-    tokio::time::timeout(wait, closed).await.is_err()
+    timeout(wait, closed).await.is_err()
 }
 
 /// A client gets `--max-sessions-per-ip` sessions at once and no more, counted
@@ -492,10 +497,10 @@ async fn the_per_ip_cap_counts_the_rightmost_forwarded_address() {
             if holds(&mut socket, Duration::from_millis(200)).await {
                 return socket;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
     };
-    let reopened = tokio::time::timeout(Duration::from_secs(5), reopened)
+    let reopened = timeout(Duration::from_secs(5), reopened)
         .await
         .expect("the lease was not released when its session ended");
 
