@@ -29,7 +29,6 @@ use std::{
     str::FromStr,
     time::Duration,
 };
-use tokio::time::timeout;
 
 use sqlx::{
     postgres::{
@@ -139,7 +138,7 @@ impl PostgresStore {
         let description = format!("postgres ({})", PostgresUrl::new(url));
         let base = PgConnectOptions::from_str(url)
             .map_err(|e| StoreError(format!("{description}: {e}")))?;
-        let mut conn = timeout(
+        let mut conn = tokio::time::timeout(
             CONNECT_TIMEOUT,
             PgConnection::connect_with(&base.clone().options(MIGRATION_OPTIONS)),
         )
@@ -154,7 +153,7 @@ impl PostgresStore {
         // migrations/: every replica runs this at startup; sqlx's advisory
         // lock serialises them, the first applies what is pending and the
         // rest find nothing to do. The pod is not ready until it returns.
-        timeout(MIGRATION_TIMEOUT, sqlx::migrate!().run_direct(&mut conn))
+        tokio::time::timeout(MIGRATION_TIMEOUT, sqlx::migrate!().run_direct(&mut conn))
             .await
             .map_err(|_| {
                 StoreError(format!(
@@ -173,7 +172,7 @@ impl PostgresStore {
             // long as it takes. Asked here first, a silent one is closed.
             .after_release(|conn, _| {
                 Box::pin(async move {
-                    timeout(ANSWER_TIMEOUT, conn.ping())
+                    tokio::time::timeout(ANSWER_TIMEOUT, conn.ping())
                         .await
                         .map_err(io::Error::from)??;
                     Ok(true)
@@ -187,12 +186,14 @@ impl PostgresStore {
     pub(super) async fn in_time<T>(
         call: impl Future<Output = Result<T, StoreError>>,
     ) -> Result<T, StoreError> {
-        timeout(ANSWER_TIMEOUT, call).await.unwrap_or_else(|_| {
-            Err(StoreError(format!(
-                "no answer within {}s",
-                ANSWER_TIMEOUT.as_secs()
-            )))
-        })
+        tokio::time::timeout(ANSWER_TIMEOUT, call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(StoreError(format!(
+                    "no answer within {}s",
+                    ANSWER_TIMEOUT.as_secs()
+                )))
+            })
     }
 
     /// A pooled transaction at the isolation this module is written for.
@@ -201,21 +202,17 @@ impl PostgresStore {
     }
 }
 
-/// A transaction that decides on one client's counts.
-trait ClientLock {
-    /// Serialise every read-then-write for `client` across all replicas, for
-    /// the rest of this transaction.
-    async fn lock_client(&mut self, client: &str) -> Result<(), sqlx::Error>;
-}
-
-impl ClientLock for Transaction<'_, Postgres> {
-    async fn lock_client(&mut self, client: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(LOCK_CLIENT)
-            .bind(client)
-            .execute(&mut **self)
-            .await?;
-        Ok(())
-    }
+/// Serialise every read-then-write for `client` across all replicas, for
+/// the rest of this transaction.
+async fn lock_client(
+    tx: &mut Transaction<'_, Postgres>,
+    client: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(LOCK_CLIENT)
+        .bind(client)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// `units` as the column type; a count past `i64` is not a count anyone set.
@@ -287,7 +284,7 @@ impl LimitStore for PostgresStore {
     ) -> Result<Option<LeaseId>, StoreError> {
         let client = client.to_string();
         let mut tx = self.begin().await?;
-        tx.lock_client(&client).await?;
+        lock_client(&mut tx, &client).await?;
         let live: i64 = sqlx::query_scalar(COUNT_LIVE_LEASES)
             .bind(&client)
             .fetch_one(&mut *tx)
@@ -327,7 +324,7 @@ impl LimitStore for PostgresStore {
         }
         let client = client.to_string();
         let mut tx = self.begin().await?;
-        tx.lock_client(&client).await?;
+        lock_client(&mut tx, &client).await?;
         let windows = windows(&mut *tx, limits).await?;
         for w in &windows {
             let used = used(&mut *tx, &client, dimension, w).await?;
@@ -407,17 +404,9 @@ impl LimitStore for PostgresStore {
 mod tests {
     use std::sync::Arc;
 
-    use tokio::{
-        io::copy_bidirectional,
-        net::{
-            TcpListener,
-            TcpStream,
-        },
-        sync::{
-            oneshot,
-            watch,
-        },
-        time::sleep,
+    use tokio::net::{
+        TcpListener,
+        TcpStream,
     };
 
     use super::*;
@@ -471,58 +460,52 @@ mod tests {
         }
     }
 
-    impl PostgresStore {
-        /// Twenty tasks ask for a lease at once, four allowed; how many got one.
-        async fn leases_granted_to_twenty_racers(
-            self: Arc<Self>,
-        ) -> Result<usize, StoreError> {
-            let client = fresh_client();
-            let racers: Vec<_> = (0..20)
-                .map(|_| {
-                    let store = self.clone();
-                    tokio::spawn(async move {
-                        once_locked(|| {
-                            store.try_lease(&client, 4, Duration::from_secs(60))
-                        })
+    /// Twenty tasks ask for a lease at once, four allowed; how many got one.
+    async fn leases_granted_to_twenty_racers(
+        store: Arc<PostgresStore>,
+    ) -> Result<usize, StoreError> {
+        let client = fresh_client();
+        let racers: Vec<_> = (0..20)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    once_locked(|| store.try_lease(&client, 4, Duration::from_secs(60)))
                         .await
-                    })
                 })
-                .collect();
-            let mut granted = 0;
-            for racer in racers {
-                if racer.await.expect("racer ran")?.is_some() {
-                    granted += 1;
-                }
+            })
+            .collect();
+        let mut granted = 0;
+        for racer in racers {
+            if racer.await.expect("racer ran")?.is_some() {
+                granted += 1;
             }
-            Ok(granted)
         }
+        Ok(granted)
+    }
 
-        /// Twenty tasks count one upgrade at once, four allowed in the hour;
-        /// how many were counted.
-        async fn counts_granted_to_twenty_racers(
-            self: Arc<Self>,
-        ) -> Result<usize, StoreError> {
-            let client = fresh_client();
-            let limits = Arc::new("4/1h".parse::<WindowLimits>().unwrap());
-            let racers: Vec<_> = (0..20)
-                .map(|_| {
-                    let (store, limits) = (self.clone(), limits.clone());
-                    tokio::spawn(async move {
-                        once_locked(|| {
-                            store.count(&client, Dimension::Upgrades, 1, &limits)
-                        })
+    /// Twenty tasks count one upgrade at once, four allowed in the hour;
+    /// how many were counted.
+    async fn counts_granted_to_twenty_racers(
+        store: Arc<PostgresStore>,
+    ) -> Result<usize, StoreError> {
+        let client = fresh_client();
+        let limits = Arc::new("4/1h".parse::<WindowLimits>().unwrap());
+        let racers: Vec<_> = (0..20)
+            .map(|_| {
+                let (store, limits) = (store.clone(), limits.clone());
+                tokio::spawn(async move {
+                    once_locked(|| store.count(&client, Dimension::Upgrades, 1, &limits))
                         .await
-                    })
                 })
-                .collect();
-            let mut counted = 0;
-            for racer in racers {
-                if racer.await.expect("racer ran")? {
-                    counted += 1;
-                }
+            })
+            .collect();
+        let mut counted = 0;
+        for racer in racers {
+            if racer.await.expect("racer ran")? {
+                counted += 1;
             }
-            Ok(counted)
         }
+        Ok(counted)
     }
 
     #[tokio::test]
@@ -539,7 +522,7 @@ mod tests {
         let Some(store) = store().await? else {
             return Ok(());
         };
-        assert_eq!(Arc::new(store).leases_granted_to_twenty_racers().await?, 4);
+        assert_eq!(leases_granted_to_twenty_racers(Arc::new(store)).await?, 4);
         Ok(())
     }
 
@@ -548,7 +531,7 @@ mod tests {
         let Some(store) = store().await? else {
             return Ok(());
         };
-        assert_eq!(Arc::new(store).counts_granted_to_twenty_racers().await?, 4);
+        assert_eq!(counts_granted_to_twenty_racers(Arc::new(store)).await?, 4);
         Ok(())
     }
 
@@ -624,13 +607,10 @@ mod tests {
             assert_eq!(default, "repeatable read", "the new default did not take");
             let named =
                 |what| move |StoreError(why)| StoreError(format!("{what}: {why}"));
-            let leases = store
-                .clone()
-                .leases_granted_to_twenty_racers()
+            let leases = leases_granted_to_twenty_racers(store.clone())
                 .await
                 .map_err(named("leases"))?;
-            let counts = store
-                .counts_granted_to_twenty_racers()
+            let counts = counts_granted_to_twenty_racers(store)
                 .await
                 .map_err(named("counts"))?;
             Ok::<_, StoreError>((leases, counts))
@@ -656,8 +636,8 @@ mod tests {
         };
         let url = url().expect("a store means a url");
         let (stuck, other) = (fresh_client(), fresh_client());
-        let (locked_tx, locked_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let holder = tokio::spawn(async move {
             let mut conn = PgConnection::connect(&url).await?;
             // The same key `lock_client` takes, as a session lock.
@@ -669,7 +649,7 @@ mod tests {
             // Released on request, or after long enough that a call with
             // no lock timeout comes back granted and fails the test rather
             // than hanging it.
-            let _ = timeout(Duration::from_secs(8), release_rx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(8), release_rx).await;
             conn.close().await
         });
         locked_rx.await.expect("holder took the lock");
@@ -758,7 +738,7 @@ mod tests {
     /// nothing, for good. Those made once it speaks again work.
     struct Line {
         url: String,
-        silent: watch::Sender<bool>,
+        silent: tokio::sync::watch::Sender<bool>,
     }
 
     impl Line {
@@ -772,7 +752,7 @@ mod tests {
             let here = listener.local_addr().unwrap();
             url.set_host(Some("127.0.0.1")).unwrap();
             url.set_port(Some(here.port())).unwrap();
-            let (silent, heard) = watch::channel(false);
+            let (silent, heard) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {
                 loop {
                     let (mut client, _) = listener.accept().await.unwrap();
@@ -780,7 +760,7 @@ mod tests {
                     let mut heard = heard.clone();
                     tokio::spawn(async move {
                         tokio::select! {
-                            _ = copy_bidirectional(&mut client, &mut server) => {}
+                            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
                             _ = async { heard.wait_for(|silent| *silent).await.map(drop) } => {
                                 std::future::pending::<()>().await;
                             }
@@ -812,7 +792,7 @@ mod tests {
         let client = fresh_client();
         let mut holder = PgConnection::connect(&url).await?;
         let mut held = holder.begin().await?;
-        held.lock_client(&client.to_string()).await?;
+        lock_client(&mut held, &client.to_string()).await?;
         let calls: Vec<_> = (0..MAX_CONNECTIONS)
             .map(|_| {
                 let store = store.clone();
@@ -820,7 +800,7 @@ mod tests {
             })
             .collect();
         // Nothing announces a wait for a lock, and it lasts a second at most.
-        timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_locks AS waiting JOIN pg_locks AS held \
@@ -833,7 +813,7 @@ mod tests {
                 if waiting == i64::from(MAX_CONNECTIONS) {
                     return Ok::<_, StoreError>(());
                 }
-                sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -842,7 +822,7 @@ mod tests {
         held.commit().await?;
 
         for call in calls {
-            let answer = timeout(2 * ANSWER_TIMEOUT, call)
+            let answer = tokio::time::timeout(2 * ANSWER_TIMEOUT, call)
                 .await
                 .expect("a call outlived a silent database")
                 .expect("the call ran");
@@ -850,7 +830,7 @@ mod tests {
         }
 
         line.silent.send_replace(false);
-        timeout(3 * ANSWER_TIMEOUT, async {
+        tokio::time::timeout(3 * ANSWER_TIMEOUT, async {
             while store.try_lease(&fresh_client(), 1, LEASE).await.is_err() {}
         })
         .await
