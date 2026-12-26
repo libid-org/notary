@@ -4,6 +4,11 @@
 
 mod common;
 
+use common::{
+    Session as _,
+    Socket,
+};
+
 use std::{
     io::Read,
     process::{
@@ -23,6 +28,7 @@ use notary::{
     server,
     NotaryServerConfig,
 };
+use serde::Deserialize;
 use tokio::{
     io::{
         AsyncReadExt,
@@ -36,7 +42,6 @@ use tokio::{
 };
 use tokio_tungstenite::{
     connect_async,
-    tungstenite,
     tungstenite::{
         client::IntoClientRequest,
         http::HeaderValue,
@@ -49,9 +54,6 @@ const TEST_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7b
 
 /// The real binary.
 const NOTARY: &str = env!("CARGO_BIN_EXE_notary");
-
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 /// The CLI as `main` parses it, on top of the signing key alone.
 fn parse(args: &[&str]) -> NotaryServerConfig {
@@ -91,31 +93,24 @@ async fn session_from(
     Ok(socket)
 }
 
-/// The session is still running `wait` later: the notary may talk on the
-/// socket -- its session does -- but has not closed it.
-async fn holds(socket: &mut Socket, wait: Duration) -> bool {
-    let closed = async {
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {}
-            }
-        }
-    };
-    timeout(wait, closed).await.is_err()
+/// How an upgrade was refused.
+trait Refused {
+    /// The status and the body, as the browser sees them.
+    fn refusal(self) -> (u16, String);
 }
 
-/// How an upgrade was refused, as the browser sees it.
-fn refusal(error: tungstenite::Error) -> (u16, String) {
-    let tungstenite::Error::Http(response) = error else {
-        panic!("expected an HTTP refusal, got: {error}");
-    };
-    let body = response
-        .body()
-        .as_deref()
-        .map(|body| String::from_utf8_lossy(body).into_owned())
-        .unwrap_or_default();
-    (response.status().as_u16(), body)
+impl Refused for tungstenite::Error {
+    fn refusal(self) -> (u16, String) {
+        let tungstenite::Error::Http(response) = self else {
+            panic!("expected an HTTP refusal, got: {self}");
+        };
+        let body = response
+            .body()
+            .as_deref()
+            .map(|body| String::from_utf8_lossy(body).into_owned())
+            .unwrap_or_default();
+        (response.status().as_u16(), body)
+    }
 }
 
 /// Without `--internal-proxy-route` the internal route does not exist: a
@@ -127,11 +122,10 @@ async fn the_internal_route_is_absent_unless_configured() {
     let internal = internal_url(handle.ws_local_addr().unwrap());
 
     for client in [None, Some("203.0.113.7")] {
-        let (status, _) = refusal(
-            session_from(&internal, client)
-                .await
-                .expect_err("the internal route must not exist"),
-        );
+        let (status, _) = session_from(&internal, client)
+            .await
+            .expect_err("the internal route must not exist")
+            .refusal();
         assert_eq!(status, 404, "client {client:?}");
     }
     handle.shutdown();
@@ -155,11 +149,10 @@ async fn the_internal_route_refuses_a_proxied_request_and_admits_a_direct_one() 
         request
             .headers_mut()
             .insert(header, HeaderValue::from_static("203.0.113.7"));
-        let (status, body) = refusal(
-            connect_async(request)
-                .await
-                .expect_err("a proxied request must be refused"),
-        );
+        let (status, body) = connect_async(request)
+            .await
+            .expect_err("a proxied request must be refused")
+            .refusal();
         assert_eq!(status, 403, "{header}");
         assert_eq!(
             body, "internal route is not served through a proxy",
@@ -171,7 +164,7 @@ async fn the_internal_route_refuses_a_proxied_request_and_admits_a_direct_one() 
         .await
         .expect("a direct request is admitted");
     assert!(
-        holds(&mut direct, Duration::from_millis(300)).await,
+        direct.holds(Duration::from_millis(300)).await,
         "the direct session was closed"
     );
     handle.shutdown();
@@ -225,7 +218,7 @@ async fn the_internal_route_counts_nothing_per_client() {
     }
     for (n, socket) in internal_sessions.iter_mut().enumerate() {
         assert!(
-            holds(socket, Duration::from_millis(300)).await,
+            socket.holds(Duration::from_millis(300)).await,
             "internal session {} was refused or closed",
             n + 1
         );
@@ -235,7 +228,7 @@ async fn the_internal_route_counts_nothing_per_client() {
     let mut first = session_from(&public, Some("203.0.113.7"))
         .await
         .expect("the first public session");
-    assert!(holds(&mut first, Duration::from_millis(300)).await);
+    assert!(first.holds(Duration::from_millis(300)).await);
     let refused = session_from(&public, Some("203.0.113.7"))
         .await
         .expect_err("a second public session from one client must be refused");
@@ -253,7 +246,7 @@ async fn the_internal_route_counts_nothing_per_client() {
 
     // Still nothing on the internal side has been touched by it.
     for socket in internal_sessions.iter_mut() {
-        assert!(holds(socket, Duration::from_millis(100)).await);
+        assert!(socket.holds(Duration::from_millis(100)).await);
     }
 
     handle.shutdown();
@@ -301,21 +294,28 @@ async fn healthcheck_is_ok_with_and_without_the_internal_route() {
             .await
             .expect("GET /healthcheck");
         assert_eq!(response.status(), 200, "{flags:?}");
-        let body: serde_json::Value = response.json().await.unwrap();
-        assert_eq!(body["status"], "ok", "{flags:?}");
+        let body: Health = response.json().await.unwrap();
+        assert_eq!(body.status, "ok", "{flags:?}");
         handle.shutdown();
     }
 }
 
-/// Everything `socket` receives until the server closes it. A socket still
-/// open after `wait` fails the test.
-async fn until_closed(socket: &mut TcpStream, wait: Duration) -> String {
-    let mut received = Vec::new();
-    timeout(wait, socket.read_to_end(&mut received))
-        .await
-        .expect("the server must close the connection")
-        .unwrap();
-    String::from_utf8_lossy(&received).into_owned()
+/// A connection that the server is to end.
+trait UntilClosed {
+    /// Everything received until the server closes it. A socket still open
+    /// after `wait` fails the test.
+    async fn until_closed(&mut self, wait: Duration) -> String;
+}
+
+impl UntilClosed for TcpStream {
+    async fn until_closed(&mut self, wait: Duration) -> String {
+        let mut received = Vec::new();
+        timeout(wait, self.read_to_end(&mut received))
+            .await
+            .expect("the server must close the connection")
+            .unwrap();
+        String::from_utf8_lossy(&received).into_owned()
+    }
 }
 
 /// A connection that has not sent its request headers by the setup deadline
@@ -341,7 +341,7 @@ async fn a_connection_without_a_request_is_closed_at_the_setup_deadline() {
         let started = std::time::Instant::now();
         let mut socket = TcpStream::connect(addr).await.unwrap();
         socket.write_all(opening.as_bytes()).await.unwrap();
-        let reply = until_closed(&mut socket, deadline * 5).await;
+        let reply = socket.until_closed(deadline * 5).await;
         assert!(
             started.elapsed() >= deadline,
             "closed before the deadline on {opening:?}"
@@ -364,7 +364,7 @@ async fn the_http2_preface_is_refused() {
         .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
         .await
         .unwrap();
-    assert_eq!(until_closed(&mut socket, Duration::from_secs(5)).await, "");
+    assert_eq!(socket.until_closed(Duration::from_secs(5)).await, "");
     handle.shutdown();
 }
 
@@ -406,8 +406,8 @@ async fn spawn_notary() -> (Spawned, Ports) {
 async fn spawn_by(command: impl Fn() -> Command) -> (Spawned, Ports) {
     for _ in 0..common::TRIES {
         let ports = Ports::free().await;
-        let mut notary = spawn_on(&ports, command());
-        match until_up(&mut notary, ports.public).await {
+        let mut notary = ports.spawn(command());
+        match notary.until_up(ports.public).await {
             Ok(()) => return (notary, ports),
             Err(stderr) if common::is_addr_in_use(&stderr) => continue,
             Err(stderr) => {
@@ -418,62 +418,87 @@ async fn spawn_by(command: impl Fn() -> Command) -> (Spawned, Ports) {
     panic!("no free ports in {} tries", common::TRIES)
 }
 
-/// The real binary, on `ports`, with the memory store and the internal
-/// route, its stderr kept.
-fn spawn_on(ports: &Ports, mut command: Command) -> Spawned {
-    let mut child = command
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &ports.mpc.to_string(),
-            "--ws-port",
-            &ports.public.to_string(),
-            "--internal-proxy-route",
-            "--limits-store",
-            "memory",
-            "--signing-key",
-            TEST_KEY,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the notary binary starts");
-    // Drained as it is written: a full pipe would block the notary's logs,
-    // and with them the notary.
-    let mut pipe = child.stderr.take().expect("stderr is piped");
-    let stderr = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        bytes
-    });
-    Spawned {
-        child,
-        stderr: Some(stderr),
+impl Ports {
+    /// The real binary, on these ports, with the memory store and the internal
+    /// route, its stderr kept.
+    fn spawn(&self, mut command: Command) -> Spawned {
+        let mut child = command
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &self.mpc.to_string(),
+                "--ws-port",
+                &self.public.to_string(),
+                "--internal-proxy-route",
+                "--limits-store",
+                "memory",
+                "--signing-key",
+                TEST_KEY,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the notary binary starts");
+        // Drained as it is written: a full pipe would block the notary's logs,
+        // and with them the notary.
+        let mut pipe = child.stderr.take().expect("stderr is piped");
+        let stderr = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        });
+        Spawned {
+            child,
+            stderr: Some(stderr),
+        }
     }
 }
 
-/// Wait for `notary`'s public health check on `port` to answer 200, or for
-/// the process to exit first -- an `Err` carrying its stderr.
-async fn until_up(notary: &mut Spawned, port: u16) -> Result<(), String> {
-    let up = async {
-        loop {
-            if health(port).await == Some(200) {
-                return Ok(());
+impl Spawned {
+    /// Wait for its public health check on `port` to answer 200, or for
+    /// the process to exit first -- an `Err` carrying its stderr.
+    async fn until_up(&mut self, port: u16) -> Result<(), String> {
+        let up = async {
+            loop {
+                if health(port).await == Some(200) {
+                    return Ok(());
+                }
+                if self.child.try_wait().unwrap().is_some() {
+                    return Err(self.stderr());
+                }
+                sleep(Duration::from_millis(50)).await;
             }
-            if notary.child.try_wait().unwrap().is_some() {
-                return Err(notary.stderr());
-            }
-            sleep(Duration::from_millis(50)).await;
+        };
+        match timeout(Duration::from_secs(20), up).await {
+            Ok(result) => result,
+            Err(elapsed) => panic!(
+                "the notary never answered its health check ({elapsed}):\n{}",
+                self.stderr()
+            ),
         }
-    };
-    match timeout(Duration::from_secs(20), up).await {
-        Ok(result) => result,
-        Err(_) => panic!(
-            "the notary never answered its health check:\n{}",
-            notary.stderr()
-        ),
     }
+
+    /// Its exit status within `within`, or a panic.
+    async fn exit_status(&mut self, within: Duration) -> std::process::ExitStatus {
+        let exited = async {
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    return status;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(within, exited)
+            .await
+            .unwrap_or_else(|_| panic!("the notary did not exit within {within:?}"))
+    }
+}
+
+/// The health check's answer.
+#[derive(Deserialize)]
+struct Health {
+    status: String,
 }
 
 /// The health check's status on `port`, or `None` while nothing answers.
@@ -492,7 +517,7 @@ async fn until_draining(port: u16) {
         while health(port).await != Some(503) {
             sleep(Duration::from_millis(20)).await;
         }
-        let body: serde_json::Value = reqwest::Client::new()
+        let body: Health = reqwest::Client::new()
             .get(format!("http://127.0.0.1:{port}/healthcheck"))
             .send()
             .await
@@ -500,7 +525,7 @@ async fn until_draining(port: u16) {
             .json()
             .await
             .unwrap();
-        assert_eq!(body["status"], "draining");
+        assert_eq!(body.status, "draining");
     };
     timeout(Duration::from_secs(2), draining)
         .await
@@ -512,23 +537,8 @@ async fn until_draining(port: u16) {
 /// requires and the internal route refuses.
 async fn ws_session(url: &str, client: Option<&str>) -> Socket {
     let mut socket = session_from(url, client).await.expect("upgrade");
-    assert!(holds(&mut socket, Duration::from_millis(200)).await);
+    assert!(socket.holds(Duration::from_millis(200)).await);
     socket
-}
-
-/// The process's exit status within `within`, or a panic.
-async fn exit_status(notary: &mut Spawned, within: Duration) -> std::process::ExitStatus {
-    let exited = async {
-        loop {
-            if let Some(status) = notary.child.try_wait().unwrap() {
-                return status;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    };
-    timeout(within, exited)
-        .await
-        .unwrap_or_else(|_| panic!("the notary did not exit within {within:?}"))
 }
 
 /// Whose session is the last one a drain waits for.
@@ -539,92 +549,102 @@ enum Last {
     Mpc,
 }
 
-/// The real binary under SIGTERM: the health check flips to 503 at once,
-/// new upgrades are refused with 503, and the process exits -- with 0 --
-/// only once the last session has ended. One session is held on each
-/// route and on the MPC port, the other two are closed first, and `last`
-/// alone must keep the process alive: each is counted on its own.
-async fn sigterm_drains_then_exits_zero(last: Last) {
-    let (mut notary, ports) = spawn_notary().await;
+impl Last {
+    /// The real binary under SIGTERM: the health check flips to 503 at once,
+    /// new upgrades are refused with 503, and the process exits -- with 0 --
+    /// only once the last session has ended. One session is held on each
+    /// route and on the MPC port, the other two are closed first, and this
+    /// one alone must keep the process alive: each is counted on its own.
+    async fn ends_the_drain(self) {
+        let (mut notary, ports) = spawn_notary().await;
 
-    // One session on each route and on the MPC port, each past the point
-    // where it counts: the browser's first frame, the prover's first byte.
-    let mut public = Some(ws_session(&ports.public(), Some("203.0.113.7")).await);
-    let mut internal = Some(ws_session(&ports.internal(), None).await);
-    let mut mpc = TcpStream::connect(("127.0.0.1", ports.mpc))
-        .await
-        .expect("MPC connect");
-    mpc.write_all(b"\x16")
-        .await
-        .expect("the prover's first byte");
-    let mut mpc = Some(mpc);
-    sleep(Duration::from_millis(100)).await;
+        // One session on each route and on the MPC port, each past the point
+        // where it counts: the browser's first frame, the prover's first byte.
+        let mut public = Some(ws_session(&ports.public(), Some("203.0.113.7")).await);
+        let mut internal = Some(ws_session(&ports.internal(), None).await);
+        let mut mpc = TcpStream::connect(("127.0.0.1", ports.mpc))
+            .await
+            .expect("MPC connect");
+        mpc.write_all(b"\x16")
+            .await
+            .expect("the prover's first byte");
+        let mut mpc = Some(mpc);
+        sleep(Duration::from_millis(100)).await;
 
-    notary.signal(libc::SIGTERM);
-    until_draining(ports.public).await;
-    assert!(
-        notary.child.try_wait().unwrap().is_none(),
-        "the notary exited with sessions still in flight"
-    );
+        notary.signal(libc::SIGTERM);
+        until_draining(ports.public).await;
+        assert!(
+            notary.child.try_wait().unwrap().is_none(),
+            "the notary exited with sessions still in flight"
+        );
 
-    // Nothing new is taken while draining -- and the listener is still
-    // open to say so, because a closed port reads as a crash. The client is
-    // named, so the draining check is the only thing that can refuse.
-    let mut request = ports.public().into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
-    let refused = connect_async(request)
-        .await
-        .expect_err("a new session was accepted while draining");
-    let tungstenite::Error::Http(response) = refused else {
-        panic!("expected an HTTP 503 while draining, got: {refused}");
-    };
-    assert_eq!(response.status(), 503);
-    assert!(
-        holds(public.as_mut().unwrap(), Duration::from_millis(200)).await,
-        "the public session in flight was cut off by the drain"
-    );
-    assert!(
-        holds(internal.as_mut().unwrap(), Duration::from_millis(200)).await,
-        "the internal session in flight was cut off by the drain"
-    );
+        // Nothing new is taken while draining -- and the listener is still
+        // open to say so, because a closed port reads as a crash. The client is
+        // named, so the draining check is the only thing that can refuse.
+        let mut request = ports.public().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        let refused = connect_async(request)
+            .await
+            .expect_err("a new session was accepted while draining");
+        let tungstenite::Error::Http(response) = refused else {
+            panic!("expected an HTTP 503 while draining, got: {refused}");
+        };
+        assert_eq!(response.status(), 503);
+        assert!(
+            public
+                .as_mut()
+                .unwrap()
+                .holds(Duration::from_millis(200))
+                .await,
+            "the public session in flight was cut off by the drain"
+        );
+        assert!(
+            internal
+                .as_mut()
+                .unwrap()
+                .holds(Duration::from_millis(200))
+                .await,
+            "the internal session in flight was cut off by the drain"
+        );
 
-    // Everything but `last` ends; `last` alone keeps the process alive.
-    let mut end = |which: Last| match which {
-        Last::Public => drop(public.take()),
-        Last::Internal => drop(internal.take()),
-        Last::Mpc => drop(mpc.take()),
-    };
-    for which in [Last::Public, Last::Internal, Last::Mpc] {
-        if which != last {
-            end(which);
+        // Everything but this one ends; it alone keeps the process alive.
+        let mut end = |which: Last| match which {
+            Last::Public => drop(public.take()),
+            Last::Internal => drop(internal.take()),
+            Last::Mpc => drop(mpc.take()),
+        };
+        for which in [Last::Public, Last::Internal, Last::Mpc] {
+            if which != self {
+                end(which);
+            }
         }
-    }
-    sleep(Duration::from_millis(500)).await;
-    assert!(
-        notary.child.try_wait().unwrap().is_none(),
-        "the notary exited with a {last:?} session still in flight"
-    );
+        sleep(Duration::from_millis(500)).await;
+        assert!(
+            notary.child.try_wait().unwrap().is_none(),
+            "the notary exited with a {self:?} session still in flight"
+        );
 
-    end(last);
-    let status = exit_status(&mut notary, Duration::from_secs(5)).await;
-    assert!(status.success(), "exit status: {status}");
+        end(self);
+        let status = notary.exit_status(Duration::from_secs(5)).await;
+        assert!(status.success(), "exit status: {status}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_waits_for_the_public_session_then_exits_zero() {
-    sigterm_drains_then_exits_zero(Last::Public).await;
+    Last::Public.ends_the_drain().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_waits_for_the_internal_session_then_exits_zero() {
-    sigterm_drains_then_exits_zero(Last::Internal).await;
+    Last::Internal.ends_the_drain().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_waits_for_the_mpc_session_then_exits_zero() {
-    sigterm_drains_then_exits_zero(Last::Mpc).await;
+    Last::Mpc.ends_the_drain().await;
 }
 
 /// A second SIGTERM while draining is an operator who will not wait: the
@@ -644,10 +664,10 @@ async fn a_second_sigterm_exits_zero_without_waiting() {
     );
 
     notary.signal(libc::SIGTERM);
-    let status = exit_status(&mut notary, Duration::from_secs(2)).await;
+    let status = notary.exit_status(Duration::from_secs(2)).await;
     assert!(status.success(), "exit status: {status}");
     assert!(
-        !holds(&mut holder, Duration::from_secs(2)).await,
+        !holder.holds(Duration::from_secs(2)).await,
         "the session outlived the process"
     );
 }

@@ -6,6 +6,11 @@
 
 mod common;
 
+use common::{
+    Session as _,
+    Socket,
+};
+
 use std::{
     num::NonZeroUsize,
     time::Duration,
@@ -38,7 +43,6 @@ use notary::{
 };
 use tokio_tungstenite::{
     connect_async,
-    tungstenite,
     tungstenite::{
         client::IntoClientRequest,
         http::HeaderValue,
@@ -48,9 +52,6 @@ use tokio_tungstenite::{
 
 /// anvil #0 — public test key.
 const TEST_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 /// Parse the CLI as `main` does, on top of the arguments a bare start needs.
 fn parse(extra: &[&str]) -> Result<NotaryServerConfig, clap::Error> {
@@ -403,33 +404,6 @@ async fn session_from(url: &str, client: &str) -> Result<Socket, tungstenite::Er
     session_with(url, "x-forwarded-for", client).await
 }
 
-/// The close code and reason the notary ended a session with.
-async fn close_reason(socket: &mut Socket) -> (u16, String) {
-    let next = timeout(Duration::from_secs(5), socket.next())
-        .await
-        .expect("the notary never answered");
-    match next {
-        Some(Ok(Message::Close(Some(frame)))) => {
-            (frame.code.into(), frame.reason.to_string())
-        }
-        other => panic!("expected a close frame, got: {other:?}"),
-    }
-}
-
-/// The session is still running `wait` later: the notary may talk on the
-/// socket -- its session does -- but has not closed it.
-async fn holds(socket: &mut Socket, wait: Duration) -> bool {
-    let closed = async {
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {}
-            }
-        }
-    };
-    timeout(wait, closed).await.is_err()
-}
-
 /// A client gets `--max-sessions-per-ip` sessions at once and no more, counted
 /// against the address the load balancer forwarded -- the rightmost entry,
 /// whatever the caller put before it -- and gets one back when a session
@@ -468,7 +442,7 @@ async fn the_per_ip_cap_counts_the_rightmost_forwarded_address() {
     let mut third = session_from(&url, "203.0.113.7")
         .await
         .expect("the upgrade itself is not refused");
-    let (code, reason) = close_reason(&mut third).await;
+    let (code, reason) = third.close_reason().await;
     assert_eq!(code, u16::from(CloseCode::Again), "reason: {reason}");
     assert!(reason.contains("this client"), "{reason}");
 
@@ -477,10 +451,7 @@ async fn the_per_ip_cap_counts_the_rightmost_forwarded_address() {
     let mut forged = session_from(&url, "9.9.9.9, 203.0.113.7")
         .await
         .expect("upgrade");
-    assert_eq!(
-        close_reason(&mut forged).await.0,
-        u16::from(CloseCode::Again)
-    );
+    assert_eq!(forged.close_reason().await.0, u16::from(CloseCode::Again));
 
     // Another client is unaffected -- the cap is per client, and the key is
     // the forwarded address rather than the peer every one of these shares.
@@ -494,7 +465,7 @@ async fn the_per_ip_cap_counts_the_rightmost_forwarded_address() {
     let reopened = async {
         loop {
             let mut socket = session_from(&url, "203.0.113.7").await.expect("upgrade");
-            if holds(&mut socket, Duration::from_millis(200)).await {
+            if socket.holds(Duration::from_millis(200)).await {
                 return socket;
             }
             sleep(Duration::from_millis(20)).await;
@@ -646,18 +617,18 @@ async fn cf_connecting_ip_mode_keys_on_the_cloudflare_header() {
     let mut first = session_with(&url, "cf-connecting-ip", "203.0.113.7")
         .await
         .expect("the Cloudflare header names the client");
-    assert!(holds(&mut first, Duration::from_millis(200)).await);
+    assert!(first.holds(Duration::from_millis(200)).await);
 
     // The key is the header's value: another value is another client, with
     // a budget of its own; the same value is this client, at its cap.
     let mut other = session_with(&url, "cf-connecting-ip", "198.51.100.4")
         .await
         .expect("a different client must not share the budget");
-    assert!(holds(&mut other, Duration::from_millis(200)).await);
+    assert!(other.holds(Duration::from_millis(200)).await);
     let mut same = session_with(&url, "cf-connecting-ip", "203.0.113.7")
         .await
         .expect("the upgrade itself is not refused");
-    let (code, reason) = close_reason(&mut same).await;
+    let (code, reason) = same.close_reason().await;
     assert_eq!(code, u16::from(CloseCode::Again), "reason: {reason}");
     assert!(reason.contains("this client"), "{reason}");
 

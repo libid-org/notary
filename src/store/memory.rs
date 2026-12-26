@@ -85,6 +85,15 @@ impl WindowKey {
     }
 }
 
+/// `units` more of `dimension` for one client, under `limits`.
+#[derive(Clone, Copy)]
+struct Count<'a> {
+    client: &'a ClientKey,
+    dimension: Dimension,
+    units: u64,
+    limits: &'a WindowLimits,
+}
+
 fn unix_now() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -99,34 +108,20 @@ impl Inner {
             .count()
     }
 
-    /// Whether `units` more fit in every window of `limits` at `now`.
-    fn room(
-        &self,
-        client: &ClientKey,
-        dimension: Dimension,
-        units: u64,
-        limits: &WindowLimits,
-        now: Duration,
-    ) -> bool {
-        limits.at(now.as_secs()).iter().all(|w| {
-            let key = WindowKey::new(*client, dimension, w);
-            w.fits(self.windows.get(&key).copied().unwrap_or(0), units)
+    /// Whether `count` fits in every window of its limits at `now`.
+    fn room(&self, count: Count<'_>, now: Duration) -> bool {
+        count.limits.at(now.as_secs()).iter().all(|w| {
+            let key = WindowKey::new(*count.client, count.dimension, w);
+            w.fits(self.windows.get(&key).copied().unwrap_or(0), count.units)
         })
     }
 
-    /// Add `units` to every window of `limits` at `now`.
-    fn add(
-        &mut self,
-        client: &ClientKey,
-        dimension: Dimension,
-        units: u64,
-        limits: &WindowLimits,
-        now: Duration,
-    ) {
-        for w in limits.at(now.as_secs()) {
-            let key = WindowKey::new(*client, dimension, &w);
+    /// Add `count` to every window of its limits at `now`.
+    fn add(&mut self, count: Count<'_>, now: Duration) {
+        for w in count.limits.at(now.as_secs()) {
+            let key = WindowKey::new(*count.client, count.dimension, &w);
             let used = self.windows.entry(key).or_insert(0);
-            *used = used.saturating_add(units);
+            *used = used.saturating_add(count.units);
         }
     }
 
@@ -182,12 +177,18 @@ impl LimitStore for MemoryStore {
         units: u64,
         limits: &WindowLimits,
     ) -> Result<bool, StoreError> {
+        let count = Count {
+            client,
+            dimension,
+            units,
+            limits,
+        };
         let now = unix_now();
         let mut inner = self.lock();
-        if !inner.room(client, dimension, units, limits, now) {
+        if !inner.room(count, now) {
             return Ok(false);
         }
-        inner.add(client, dimension, units, limits, now);
+        inner.add(count, now);
         Ok(true)
     }
 
@@ -198,9 +199,13 @@ impl LimitStore for MemoryStore {
         units: u64,
         limits: &WindowLimits,
     ) -> Result<bool, StoreError> {
-        Ok(self
-            .lock()
-            .room(client, dimension, units, limits, unix_now()))
+        let count = Count {
+            client,
+            dimension,
+            units,
+            limits,
+        };
+        Ok(self.lock().room(count, unix_now()))
     }
 
     async fn charge(
@@ -210,8 +215,13 @@ impl LimitStore for MemoryStore {
         units: u64,
         limits: &WindowLimits,
     ) -> Result<(), StoreError> {
-        self.lock()
-            .add(client, dimension, units, limits, unix_now());
+        let count = Count {
+            client,
+            dimension,
+            units,
+            limits,
+        };
+        self.lock().add(count, unix_now());
         Ok(())
     }
 
@@ -255,9 +265,15 @@ mod tests {
         let limits = "2/1m".parse::<WindowLimits>().unwrap();
         let mut inner = Inner::default();
         let t0 = Duration::from_secs(60 * 16_667); // a minute boundary
-        inner.add(&c, d, 2, &limits, t0);
-        assert!(!inner.room(&c, d, 1, &limits, t0 + Duration::from_secs(59)));
-        assert!(inner.room(&c, d, 1, &limits, t0 + Duration::from_secs(60)));
+        let count = |units| Count {
+            client: &c,
+            dimension: d,
+            units,
+            limits: &limits,
+        };
+        inner.add(count(2), t0);
+        assert!(!inner.room(count(1), t0 + Duration::from_secs(59)));
+        assert!(inner.room(count(1), t0 + Duration::from_secs(60)));
         assert_eq!(inner.sweep(Instant::now(), t0 + Duration::from_secs(60)), 0);
         assert_eq!(
             inner.sweep(Instant::now(), t0 + Duration::from_millis(60_001)),
@@ -282,8 +298,15 @@ mod tests {
             .expect("lease");
         let second = "1/1s".parse::<WindowLimits>().unwrap();
         let hour = "1/1h".parse::<WindowLimits>().unwrap();
-        inner.add(&c, Dimension::Bytes, 1, &second, u0);
-        inner.add(&c, Dimension::Bytes, 1, &hour, u0);
+        for limits in [&second, &hour] {
+            let count = Count {
+                client: &c,
+                dimension: Dimension::Bytes,
+                units: 1,
+                limits,
+            };
+            inner.add(count, u0);
+        }
         // Nothing is due while the blink and the second still run.
         let early = Duration::from_millis(19);
         assert_eq!(inner.sweep(t0 + early, u0 + Duration::from_secs(1)), 0);

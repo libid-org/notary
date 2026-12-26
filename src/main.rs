@@ -8,5 +8,5 @@ use notary::{
 
 fn main() -> anyhow::Result<()> {
     cli::init_tracing();
-    cli::serve(NotaryServerConfig::parse(), None)
+    NotaryServerConfig::parse().serve(None)
 }

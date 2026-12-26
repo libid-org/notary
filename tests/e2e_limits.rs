@@ -19,6 +19,11 @@
 
 mod common;
 
+use common::{
+    Session as _,
+    Socket,
+};
+
 use notary::limits::{
     RELAY_PIPE_BYTES,
     RELAY_READ_BYTES,
@@ -52,6 +57,10 @@ use libid_transcript::{
     ceremony::Layout,
     read_msg,
     AttestationWire,
+};
+use serde::{
+    de::IgnoredAny,
+    Deserialize,
 };
 use sqlx::{
     postgres::PgConnectOptions,
@@ -90,7 +99,6 @@ use tokio::{
 };
 use tokio_tungstenite::{
     connect_async,
-    tungstenite,
     tungstenite::{
         client::IntoClientRequest,
         http::HeaderValue,
@@ -107,9 +115,6 @@ const TEST_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7b
 /// The compressed SEC1 public key for [`TEST_KEY`].
 const TEST_PUBKEY: &str =
     "038318535b54105d4a7aae60c08fc45f9687181b4fdfc625bd1a753fa7397fed75";
-
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 /// The headers an upgrade carries, as the load balancer would set them.
 type Headers<'a> = &'a [(&'static str, &'a str)];
@@ -495,43 +500,22 @@ async fn held_session(url: &str, headers: Headers<'_>) -> Result<Socket, Refused
     Ok(socket)
 }
 
-/// The close code and reason the notary ended a session with.
-async fn close_reason(socket: &mut Socket) -> (u16, String) {
-    let next = timeout(Duration::from_secs(5), socket.next())
-        .await
-        .expect("the notary never answered");
-    match next {
-        Some(Ok(Message::Close(Some(frame)))) => {
-            (frame.code.into(), frame.reason.to_string())
-        }
-        other => panic!("expected a close frame, got: {other:?}"),
-    }
-}
-
-/// The session is still running `wait` later: the notary may talk on the
-/// socket -- its session does -- but has not closed it.
-async fn holds(socket: &mut Socket, wait: Duration) -> bool {
-    let closed = async {
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {}
-            }
-        }
-    };
-    timeout(wait, closed).await.is_err()
-}
-
 /// A held session the notary has admitted: not closed within 300 ms.
 async fn admitted(url: &str, headers: Headers<'_>) -> Socket {
     let mut socket = held_session(url, headers)
         .await
         .unwrap_or_else(|refused| panic!("refused at the upgrade: {refused:?}"));
     assert!(
-        holds(&mut socket, Duration::from_millis(300)).await,
+        socket.holds(Duration::from_millis(300)).await,
         "the session was closed"
     );
     socket
+}
+
+/// A provider's keys, as the MPC-TLS session reads them.
+#[derive(Deserialize)]
+struct Jwks {
+    keys: Vec<IgnoredAny>,
 }
 
 /// What a session came to.
@@ -692,56 +676,101 @@ async fn run_session(url: &str, headers: Headers<'_>) -> Result<Outcome, Refused
     Ok(session(upgrade(url, headers).await?).await)
 }
 
-/// The attestation is the notary's: the record names the fixture's server,
-/// and the signature recovers to the notary's public key.
-fn assert_signed(attestation: &AttestationWire) {
-    assert_eq!(
-        &attestation.attested_data[..32],
-        &libid_crypto::keccak256(SERVER_DOMAIN.as_bytes())
-    );
-    assert_eq!(attestation.notary_signature.len(), 65);
-    let recovered = libid_crypto::recover_eth_claim(
-        &attestation.notary_signature,
-        &libid_crypto::keccak256(&attestation.attested_data),
-    )
-    .expect("the signature recovers");
-    assert_eq!(
-        hex::encode(recovered.to_encoded_point(true).as_bytes()),
-        TEST_PUBKEY
-    );
+/// An attestation that a prover got.
+trait Signed {
+    /// It is the notary's: the record names the fixture's server, and the
+    /// signature recovers to the notary's public key.
+    fn assert_signed(&self);
+}
+
+impl Signed for AttestationWire {
+    fn assert_signed(&self) {
+        assert_eq!(
+            &self.attested_data[..32],
+            &libid_crypto::keccak256(SERVER_DOMAIN.as_bytes())
+        );
+        assert_eq!(self.notary_signature.len(), 65);
+        let recovered = libid_crypto::recover_eth_claim(
+            &self.notary_signature,
+            &libid_crypto::keccak256(&self.attested_data),
+        )
+        .expect("the signature recovers");
+        assert_eq!(
+            hex::encode(recovered.to_encoded_point(true).as_bytes()),
+            TEST_PUBKEY
+        );
+    }
 }
 
 // ─── The store, read directly ───────────────────────────────────────────────
 
-/// `client`'s live leases.
-async fn live_leases(pool: &PgPool, client: &str) -> i64 {
-    sqlx::query_scalar(
+/// The shared tables, as the suite reads them beside the notaries.
+trait Tables {
+    /// `client`'s live leases.
+    async fn live_leases(&self, client: &str) -> i64;
+
+    /// The bytes charged to `client` in its fullest window.
+    async fn bytes_charged(&self, client: &str) -> i64;
+
+    /// Every row of `table`.
+    async fn rows(&self, table: &str) -> i64;
+
+    /// Wait until `client` holds exactly `n` live leases.
+    async fn until_leases(&self, client: &str, n: i64);
+
+    /// Wait until `client` has been charged more than `above` bytes; the total.
+    async fn until_charged(&self, client: &str, above: i64) -> i64;
+}
+
+impl Tables for PgPool {
+    async fn live_leases(&self, client: &str) -> i64 {
+        sqlx::query_scalar(
         "SELECT count(*) FROM notary_leases WHERE client_key = $1 AND expires_at > now()",
     )
     .bind(client)
-    .fetch_one(pool)
+    .fetch_one(self)
     .await
     .expect("count leases")
-}
+    }
 
-/// The bytes charged to `client` in its fullest window.
-async fn bytes_charged(pool: &PgPool, client: &str) -> i64 {
-    sqlx::query_scalar(
-        "SELECT coalesce(max(units), 0) FROM notary_windows
+    async fn bytes_charged(&self, client: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT coalesce(max(units), 0) FROM notary_windows
          WHERE client_key = $1 AND dimension = 'bytes'",
-    )
-    .bind(client)
-    .fetch_one(pool)
-    .await
-    .expect("read the bytes window")
-}
-
-/// Every row of `table`.
-async fn rows(pool: &PgPool, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-        .fetch_one(pool)
+        )
+        .bind(client)
+        .fetch_one(self)
         .await
-        .expect("count rows")
+        .expect("read the bytes window")
+    }
+
+    async fn rows(&self, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(self)
+            .await
+            .expect("count rows")
+    }
+
+    async fn until_leases(&self, client: &str, n: i64) {
+        poll(
+            Duration::from_secs(5),
+            &format!("{client} holds {n} leases"),
+            || async move { (self.live_leases(client).await == n).then_some(()) },
+        )
+        .await;
+    }
+
+    async fn until_charged(&self, client: &str, above: i64) -> i64 {
+        poll(
+            Duration::from_secs(5),
+            &format!("{client} charged past {above} bytes"),
+            || async move {
+                let charged = self.bytes_charged(client).await;
+                (charged > above).then_some(charged)
+            },
+        )
+        .await
+    }
 }
 
 /// Poll `check` every 50 ms until it answers, or fail with `what`.
@@ -758,29 +787,6 @@ where
         assert!(Instant::now() < deadline, "not within {within:?}: {what}");
         sleep(Duration::from_millis(50)).await;
     }
-}
-
-/// Wait until `client` holds exactly `n` live leases.
-async fn until_leases(pool: &PgPool, client: &str, n: i64) {
-    poll(
-        Duration::from_secs(5),
-        &format!("{client} holds {n} leases"),
-        || async move { (live_leases(pool, client).await == n).then_some(()) },
-    )
-    .await;
-}
-
-/// Wait until `client` has been charged more than `above` bytes; the total.
-async fn until_charged(pool: &PgPool, client: &str, above: i64) -> i64 {
-    poll(
-        Duration::from_secs(5),
-        &format!("{client} charged past {above} bytes"),
-        || async move {
-            let charged = bytes_charged(pool, client).await;
-            (charged > above).then_some(charged)
-        },
-    )
-    .await
 }
 
 // ─── A TCP forwarder, so the store can be cut and restored ──────────────────
@@ -860,13 +866,13 @@ async fn a_real_session_completes_through_the_public_port() {
     let outcome = run_session(&notary.public(), &xff(&client))
         .await
         .expect("admitted");
-    assert_signed(outcome.attested());
+    outcome.attested().assert_signed();
     let Outcome::Attested { wire_bytes, .. } = outcome else {
         unreachable!()
     };
     assert!(wire_bytes > 0, "the WebSocket carried no bytes");
 
-    until_leases(&lab.pool, &client, 0).await;
+    lab.pool.until_leases(&client, 0).await;
 }
 
 /// `--max-sessions-per-ip` counts what a client holds on every replica: two
@@ -882,12 +888,12 @@ async fn the_concurrency_cap_holds_across_two_replicas() {
 
     let first = admitted(&a.public(), &xff(&client)).await;
     let second = admitted(&a.public(), &xff(&client)).await;
-    until_leases(&lab.pool, &client, 2).await;
+    lab.pool.until_leases(&client, 2).await;
 
     let mut third = held_session(&b.public(), &xff(&client))
         .await
         .expect("the upgrade itself is not refused");
-    let (code, reason) = close_reason(&mut third).await;
+    let (code, reason) = third.close_reason().await;
     assert_eq!(code, u16::from(CloseCode::Again), "{reason}");
     assert!(reason.contains("this client"), "{reason}");
 
@@ -896,7 +902,8 @@ async fn the_concurrency_cap_holds_across_two_replicas() {
     let client = client.as_str();
     let reopened: Socket = poll(Duration::from_secs(10), "B admits", || async {
         let mut socket = held_session(&url, &xff(client)).await.expect("upgrade");
-        holds(&mut socket, Duration::from_millis(200))
+        socket
+            .holds(Duration::from_millis(200))
             .await
             .then_some(socket)
     })
@@ -977,11 +984,12 @@ async fn an_mpc_session_completes_on_the_real_binary() {
         )
         .await
         .expect("the MPC-TLS session completes");
-        let body: serde_json::Value =
+        let body: Jwks =
             serde_json::from_slice(&result.response_body).expect("the JWKS is JSON");
         assert!(
-            body["keys"].as_array().is_some_and(|keys| !keys.is_empty()),
-            "the session read Google's keys: {body}"
+            !body.keys.is_empty(),
+            "the session read Google's keys: {}",
+            String::from_utf8_lossy(&result.response_body)
         );
         let mut io = result.recovered_io;
         let attestation: AttestationWire =
@@ -1042,7 +1050,7 @@ async fn a_session_over_the_data_cap_is_cut_on_the_real_binary() {
     );
     assert!(reason.ends_with(&format!(", cap {CAP}")), "{reason}");
 
-    let charged = until_charged(&lab.pool, &client, 0).await;
+    let charged = lab.pool.until_charged(&client, 0).await;
     assert!(charged >= CAP as i64, "charged {charged}, cap {CAP}");
     assert!(
         charged <= (CAP + 2 * RELAY_READ_BYTES) as i64,
@@ -1070,7 +1078,7 @@ async fn the_bytes_window_is_charged_by_real_ceremonies() {
         .await
         .expect("admitted")
         .attested();
-    let one_session = until_charged(&lab.pool, &client, 0).await;
+    let one_session = lab.pool.until_charged(&client, 0).await;
     assert!(
         one_session > 1000,
         "a TLS handshake alone is over a kilobyte"
@@ -1095,14 +1103,14 @@ async fn the_bytes_window_is_charged_by_real_ceremonies() {
         .await
         .expect("the first session is admitted")
         .attested();
-    let charged = until_charged(&lab.pool, &client, 0).await;
+    let charged = lab.pool.until_charged(&client, 0).await;
     assert!(charged <= limit, "{charged} > {limit}");
 
     run_session(&notary.public(), &xff(&client))
         .await
         .expect("the second session is admitted: the window has room")
         .attested();
-    let charged = until_charged(&lab.pool, &client, charged).await;
+    let charged = lab.pool.until_charged(&client, charged).await;
     assert!(charged > limit, "{charged} <= {limit}");
 
     let refused = refused(
@@ -1162,8 +1170,8 @@ async fn the_internal_route_ignores_every_limit() {
         )
         .await;
     let before = (
-        rows(&lab.pool, "notary_leases").await,
-        rows(&lab.pool, "notary_windows").await,
+        lab.pool.rows("notary_leases").await,
+        lab.pool.rows("notary_windows").await,
     );
 
     let one = admitted(&notary.internal(), &[]).await;
@@ -1172,11 +1180,11 @@ async fn the_internal_route_ignores_every_limit() {
     let outcome = run_session(&notary.internal(), &[])
         .await
         .expect("the internal route admits");
-    assert_signed(outcome.attested());
+    outcome.attested().assert_signed();
 
     let after = (
-        rows(&lab.pool, "notary_leases").await,
-        rows(&lab.pool, "notary_windows").await,
+        lab.pool.rows("notary_leases").await,
+        lab.pool.rows("notary_windows").await,
     );
     // A notary still draining from the previous test may sweep expired rows
     // meanwhile; only a row that appeared is the internal route's doing.
@@ -1199,9 +1207,9 @@ async fn the_internal_route_ignores_every_limit() {
         .await
         .expect("one public session fits every minimum")
         .attested();
-    until_charged(&lab.pool, &client, 0).await;
+    lab.pool.until_charged(&client, 0).await;
     assert!(
-        rows(&lab.pool, "notary_windows").await > before.1,
+        lab.pool.rows("notary_windows").await > before.1,
         "the public session left no window rows"
     );
     drop(three);
@@ -1242,8 +1250,8 @@ async fn a_missing_header_is_400_and_cf_mode_switches_the_source() {
     let outcome = run_session(&notary.public(), &cf(&client))
         .await
         .expect("the Cloudflare header names the client");
-    assert_signed(outcome.attested());
-    until_leases(&lab.pool, &client, 0).await;
+    outcome.attested().assert_signed();
+    lab.pool.until_leases(&client, 0).await;
 
     let other = fresh_client();
     let same = admitted(&notary.public(), &cf(&client)).await;
@@ -1251,7 +1259,7 @@ async fn a_missing_header_is_400_and_cf_mode_switches_the_source() {
     let mut again = held_session(&notary.public(), &cf(&client))
         .await
         .expect("the upgrade itself is not refused");
-    let (code, reason) = close_reason(&mut again).await;
+    let (code, reason) = again.close_reason().await;
     assert_eq!(code, u16::from(CloseCode::Again), "{reason}");
     drop(other);
     drop(same);
@@ -1329,7 +1337,7 @@ async fn limits_recover_when_a_replica_dies_holding_leases() {
 
     let one = admitted(&a.public(), &xff(&client)).await;
     let two = admitted(&a.public(), &xff(&client)).await;
-    until_leases(&lab.pool, &client, 2).await;
+    lab.pool.until_leases(&client, 2).await;
 
     a.signal(libc::SIGKILL);
     let status = a.exit_status(Duration::from_secs(5)).await;
@@ -1338,16 +1346,14 @@ async fn limits_recover_when_a_replica_dies_holding_leases() {
     let mut third = held_session(&b.public(), &xff(&client))
         .await
         .expect("the upgrade itself is not refused");
-    assert_eq!(
-        close_reason(&mut third).await.0,
-        u16::from(CloseCode::Again)
-    );
+    assert_eq!(third.close_reason().await.0, u16::from(CloseCode::Again));
 
     let url = b.public();
     let client = client.as_str();
     let reopened: Socket = poll(Duration::from_secs(10), "B admits", || async {
         let mut socket = held_session(&url, &xff(client)).await.expect("upgrade");
-        holds(&mut socket, Duration::from_millis(200))
+        socket
+            .holds(Duration::from_millis(200))
             .await
             .then_some(socket)
     })
@@ -1391,7 +1397,7 @@ async fn a_session_started_before_sigterm_completes() {
     assert!(late.body.contains("draining"), "{late:?}");
 
     let outcome = running.await.expect("the session task");
-    assert_signed(outcome.attested());
+    outcome.attested().assert_signed();
     let status = notary.exit_status(Duration::from_secs(5)).await;
     assert!(status.success(), "exit status: {status}");
 }

@@ -461,45 +461,42 @@ mod tests {
             },
         };
 
-        /// The notary's half of an MPC-TLS session against the test fixture:
-        /// what `libid_tlsn::verifier` does, with the fixture's CA trusted,
-        /// ending in the real attestation path.
-        async fn fixture_mpc_session(
-            notary_io: DuplexStream,
-            state: &NotaryState,
-        ) -> Result<()> {
-            let session = Session::new(notary_io.compat());
-            let (driver, mut handle) = session.split();
-            let driver_task = tokio::spawn(driver);
-            let verifier = handle
-                .new_verifier(
-                    VerifierConfig::builder()
-                        .root_store(RootCertStore {
-                            roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
-                        })
-                        .build()
-                        .unwrap(),
-                )
-                .unwrap();
-            let VerifierCommitStart::Mpc(verifier) = verifier.commit().await.unwrap()
-            else {
-                panic!("expected MPC mode");
-            };
-            let verifier = verifier.accept().await.unwrap().run().await.unwrap();
-            let tls_transcript = verifier.tls_transcript().clone();
-            let (output, verifier) =
-                verifier.verify().await.unwrap().accept().await.unwrap();
-            verifier.close().await.unwrap();
-            handle.close();
-            let VerifierOutput {
-                server_name,
-                transcript,
-                transcript_commitments,
-                ..
-            } = output;
-            let recovered_io = driver_task.await.unwrap().unwrap().into_inner();
-            state
-                .handle_verified_session(libid_tlsn::VerifierResult {
+        impl NotaryState {
+            /// The notary's half of an MPC-TLS session against the test fixture:
+            /// what `libid_tlsn::verifier` does, with the fixture's CA trusted,
+            /// ending in the real attestation path.
+            async fn fixture_mpc_session(&self, notary_io: DuplexStream) -> Result<()> {
+                let session = Session::new(notary_io.compat());
+                let (driver, mut handle) = session.split();
+                let driver_task = tokio::spawn(driver);
+                let verifier = handle
+                    .new_verifier(
+                        VerifierConfig::builder()
+                            .root_store(RootCertStore {
+                                roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
+                            })
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let VerifierCommitStart::Mpc(verifier) = verifier.commit().await.unwrap()
+                else {
+                    panic!("expected MPC mode");
+                };
+                let verifier = verifier.accept().await.unwrap().run().await.unwrap();
+                let tls_transcript = verifier.tls_transcript().clone();
+                let (output, verifier) =
+                    verifier.verify().await.unwrap().accept().await.unwrap();
+                verifier.close().await.unwrap();
+                handle.close();
+                let VerifierOutput {
+                    server_name,
+                    transcript,
+                    transcript_commitments,
+                    ..
+                } = output;
+                let recovered_io = driver_task.await.unwrap().unwrap().into_inner();
+                self.handle_verified_session(libid_tlsn::VerifierResult {
                     partial_transcript: transcript.unwrap(),
                     server_name: server_name.unwrap(),
                     tls_transcript,
@@ -507,6 +504,7 @@ mod tests {
                     recovered_io,
                 })
                 .await
+            }
         }
 
         /// With one MPC-TLS slot taken, a second prover is not refused: it
@@ -552,7 +550,7 @@ mod tests {
                     b_state
                         .with_mpc_slot(async {
                             b_started.store(true, Ordering::SeqCst);
-                            fixture_mpc_session(notary_io, &b_state).await
+                            b_state.fixture_mpc_session(notary_io).await
                         })
                         .await
                 }

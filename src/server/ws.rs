@@ -81,7 +81,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 
 use super::{
     accounting::Accounting,
-    attestation::attestation_frame,
+    attestation::Framed as _,
     target::{
         DialError,
         Target,
@@ -293,9 +293,7 @@ impl NotaryState {
 
         // The session starts here, not at the upgrade: a slot is worth spending
         // once there is a session to spend it on.
-        let first = match timeout(self.setup_deadline, first_relayed_bytes(&mut ws_rx))
-            .await
-        {
+        let first = match timeout(self.setup_deadline, ws_rx.first_bytes()).await {
             Ok(Some(first)) => first,
             Ok(None) => {
                 tracing::info!(%peer, "ProxyMode: browser closed before starting a session");
@@ -450,7 +448,7 @@ impl NotaryState {
 
         let protocol = async {
             let result = match self.run_proxy_verifier_session(io_b, &relayed).await {
-                Ok(attestation) => match attestation_frame(&attestation).await {
+                Ok(attestation) => match attestation.frame().await {
                     Ok(frame) => end_tx.send(SessionEnd::Attested(frame)).map_err(|_| {
                         Error::NotaryServer {
                             detail: "browser disconnected before attestation handoff"
@@ -615,7 +613,7 @@ impl NotaryState {
                         detail: e.to_string(),
                     })?;
             let run = verifier.run(server_io.compat());
-            let relay = forward_upstream(proxy_io, &target, Arc::clone(&cap));
+            let relay = target.forward(proxy_io, Arc::clone(&cap));
             tokio::pin!(run);
             tokio::pin!(relay);
             let run_error = |e: tlsn::Error| Error::NotaryServer {
@@ -785,27 +783,29 @@ enum UpstreamEnd {
     Relay(std::io::Error),
 }
 
-/// Relay the prover's TLS bytes to the target, dialling it on the first byte.
-/// Until then the target sees nothing, so it cannot drop an idle connection
-/// while the prover prepares.
-async fn forward_upstream(
-    socket: DuplexStream,
-    target: &Target,
-    cap: Arc<DataCap>,
-) -> std::result::Result<(), UpstreamEnd> {
-    let mut socket = BufReader::new(socket);
-    match socket.fill_buf().await {
-        Ok([]) => return Err(UpstreamEnd::ProverLeft),
-        Ok(_) => {}
-        Err(error) => return Err(UpstreamEnd::Relay(error)),
+impl Target {
+    /// Relay the prover's TLS bytes to it, dialling it on the first byte.
+    /// Until then it sees nothing, so it cannot drop an idle connection
+    /// while the prover prepares.
+    async fn forward(
+        &self,
+        socket: DuplexStream,
+        cap: Arc<DataCap>,
+    ) -> std::result::Result<(), UpstreamEnd> {
+        let mut socket = BufReader::new(socket);
+        match socket.fill_buf().await {
+            Ok([]) => return Err(UpstreamEnd::ProverLeft),
+            Ok(_) => {}
+            Err(error) => return Err(UpstreamEnd::Relay(error)),
+        }
+        tracing::info!(target = %self, "ProxyMode: connecting");
+        let server = self.dial().await.map_err(UpstreamEnd::Connect)?;
+        let mut server = CappedIo::new(server, cap);
+        copy_bidirectional(&mut socket, &mut server)
+            .await
+            .map_err(UpstreamEnd::Relay)?;
+        Ok(())
     }
-    tracing::info!(%target, "ProxyMode: connecting");
-    let server = target.dial().await.map_err(UpstreamEnd::Connect)?;
-    let mut server = CappedIo::new(server, cap);
-    copy_bidirectional(&mut socket, &mut server)
-        .await
-        .map_err(UpstreamEnd::Relay)?;
-    Ok(())
 }
 
 /// The close reason of a session whose setup failed. The verifier's own error
@@ -826,21 +826,28 @@ enum SessionEnd {
     Aborted(CloseFrame),
 }
 
-/// The browser's first relayed bytes, or `None` if it went away before sending
-/// any.
-///
-/// Only a binary frame starts a session. Pings and text do not: a socket kept
-/// warm by pings is still an idle socket, and the point of waiting here is
-/// that idle sockets hold no session slot.
-async fn first_relayed_bytes(ws_rx: &mut SplitStream<WebSocket>) -> Option<Vec<u8>> {
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
-            Message::Binary(data) => return Some(data.to_vec()),
-            Message::Close(_) => return None,
-            _ => {}
+/// The browser's half of a session's WebSocket.
+trait Relayed {
+    /// Its first relayed bytes, or `None` if the browser went away before sending
+    /// any.
+    ///
+    /// Only a binary frame starts a session. Pings and text do not: a socket kept
+    /// warm by pings is still an idle socket, and the point of waiting here is
+    /// that idle sockets hold no session slot.
+    async fn first_bytes(&mut self) -> Option<Vec<u8>>;
+}
+
+impl Relayed for SplitStream<WebSocket> {
+    async fn first_bytes(&mut self) -> Option<Vec<u8>> {
+        while let Some(Ok(msg)) = self.next().await {
+            match msg {
+                Message::Binary(data) => return Some(data.to_vec()),
+                Message::Close(_) => return None,
+                _ => {}
+            }
         }
+        None
     }
-    None
 }
 
 /// Error for a session driver that finished while session setup was still in
@@ -1055,19 +1062,10 @@ mod tests {
                 .unwrap();
 
             let mut io = prover.finish().await.unwrap().compat();
-            let attestation: serde_json::Value = read_msg(&mut io).await.unwrap();
-            let attested_data: Vec<u8> = attestation["attested_data"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|byte| byte.as_u64().unwrap() as u8)
-                .collect();
-            let signature: Vec<u8> = attestation["notary_signature"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|byte| byte.as_u64().unwrap() as u8)
-                .collect();
+            let AttestationWire {
+                attested_data,
+                notary_signature: signature,
+            } = read_msg(&mut io).await.unwrap();
 
             assert_eq!(
                 &attested_data[..32],
@@ -1119,10 +1117,7 @@ mod tests {
         let cap = super::DataCap::new(1024);
         let (mut prover, relay) = duplex(32);
         let count = Arc::clone(&cap);
-        let pump =
-            tokio::spawn(
-                async move { super::forward_upstream(relay, &target, count).await },
-            );
+        let pump = tokio::spawn(async move { target.forward(relay, count).await });
         assert!(timeout(Duration::from_secs(60), listener.accept())
             .await
             .is_err());
@@ -1149,13 +1144,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (prover, relay) = duplex(32);
         drop(prover);
-        let error = super::forward_upstream(
-            relay,
-            &super::Target::Override(listener.local_addr().unwrap()),
-            super::DataCap::new(1024),
-        )
-        .await
-        .unwrap_err();
+        let error = super::Target::Override(listener.local_addr().unwrap())
+            .forward(relay, super::DataCap::new(1024))
+            .await
+            .unwrap_err();
         assert!(matches!(error, super::UpstreamEnd::ProverLeft));
     }
 
@@ -1368,13 +1360,15 @@ mod tests {
             close: Option<(u16, String)>,
         }
 
-        /// The client a session on `tier` is opened as: named in
-        /// `X-Forwarded-For` on the public route, as the load balancer
-        /// would; nothing on the internal route, which refuses the header.
-        fn client_on(tier: Tier) -> Option<&'static str> {
-            match tier {
-                Tier::Public => Some("203.0.113.7"),
-                Tier::Internal => None,
+        impl Tier {
+            /// The client a session on it is opened as: named in
+            /// `X-Forwarded-For` on the public route, as the load balancer
+            /// would; nothing on the internal route, which refuses the header.
+            fn test_client(self) -> Option<&'static str> {
+                match self {
+                    Tier::Public => Some("203.0.113.7"),
+                    Tier::Internal => None,
+                }
             }
         }
 
@@ -1384,7 +1378,7 @@ mod tests {
             let mut request = format!("ws://{notary_addr}{}", tier.route())
                 .into_client_request()
                 .unwrap();
-            if let Some(client) = client_on(tier) {
+            if let Some(client) = tier.test_client() {
                 request
                     .headers_mut()
                     .insert("x-forwarded-for", HeaderValue::from_str(client).unwrap());
@@ -1840,7 +1834,7 @@ mod tests {
         async fn upgrade_request(notary_addr: SocketAddr) -> reqwest::Response {
             reqwest::Client::new()
                 .get(format!("http://{notary_addr}{}", Tier::Public.route()))
-                .header("x-forwarded-for", client_on(Tier::Public).unwrap())
+                .header("x-forwarded-for", Tier::Public.test_client().unwrap())
                 .header("connection", "upgrade")
                 .header("upgrade", "websocket")
                 .header("sec-websocket-version", "13")

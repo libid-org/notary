@@ -8,38 +8,92 @@
 //! `AddrInUse`. That loss is retried on a fresh port; every other error is
 //! the test's.
 
-// Each test binary pulls in this module and uses a different subset of it;
-// what one binary leaves unused is not dead code, it is another's.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test binary uses a different subset of this module"
+)]
 
+use std::time::Duration;
+
+use futures_util::StreamExt;
 use notary::{
     server,
     NotaryServerConfig,
     NotaryServerHandle,
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::{
+        TcpListener,
+        TcpStream,
+    },
+    time::timeout,
+};
+use tokio_tungstenite::{
+    tungstenite::Message,
+    MaybeTlsStream,
+    WebSocketStream,
+};
+
+/// The browser's end of a session.
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// What the notary does with a session, as its browser sees it.
+pub(crate) trait Session {
+    /// The session is still running `wait` later: the notary may talk on the
+    /// socket -- its session does -- but has not closed it.
+    async fn holds(&mut self, wait: Duration) -> bool;
+
+    /// The close code and reason the notary ended the session with.
+    async fn close_reason(&mut self) -> (u16, String);
+}
+
+impl Session for Socket {
+    async fn holds(&mut self, wait: Duration) -> bool {
+        let closed = async {
+            loop {
+                match self.next().await {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        };
+        timeout(wait, closed).await.is_err()
+    }
+
+    async fn close_reason(&mut self) -> (u16, String) {
+        let next = timeout(Duration::from_secs(5), self.next())
+            .await
+            .expect("the notary never answered");
+        match next {
+            Some(Ok(Message::Close(Some(frame)))) => {
+                (frame.code.into(), frame.reason.to_string())
+            }
+            other => panic!("expected a close frame, got: {other:?}"),
+        }
+    }
+}
 
 /// How many free ports are tried before the start is given up on.
-pub const TRIES: usize = 16;
+pub(crate) const TRIES: usize = 16;
 
 /// Reserve an ephemeral port for the public HTTP server: bind-then-drop to
 /// learn a free port number. The number is free now, not at the server's
 /// bind; see [`start_server`].
-pub async fn free_port() -> u16 {
+pub(crate) async fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     l.local_addr().unwrap().port()
 }
 
 /// Whether `err` is the bind that lost the port race: the OS's
 /// `EADDRINUSE`, as it reads on macOS (os error 48) and Linux (98).
-pub fn is_addr_in_use(err: &impl std::fmt::Display) -> bool {
+pub(crate) fn is_addr_in_use(err: &impl std::fmt::Display) -> bool {
     err.to_string().contains("Address already in use")
 }
 
 /// Start the server on a free public port, built by `build` from that
 /// port. A start that lost the port race is retried on another port, up
 /// to [`TRIES`] times; any other error fails the test.
-pub async fn start_server(
+pub(crate) async fn start_server(
     build: impl Fn(u16) -> NotaryServerConfig,
 ) -> (NotaryServerHandle, u16) {
     for _ in 0..TRIES {
