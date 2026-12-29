@@ -513,7 +513,9 @@ pub async fn run_with(
         draining: Arc::clone(&state.draining),
         in_flight: state.in_flight.clone(),
         // A token lives from admission to the handler's return: the setup
-        // deadline bounds the first stretch, the connection deadline the second.
+        // deadline bounds the first stretch, the connection deadline the
+        // second. Where no session begins, the few seconds of its close frame
+        // stand in place of the second.
         drain_deadline: state.setup_deadline + state.connection_deadline,
     })
 }
