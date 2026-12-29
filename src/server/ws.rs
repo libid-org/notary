@@ -180,14 +180,14 @@ impl NotaryState {
         let ws = ws
             .max_frame_size(RELAY_READ_BYTES)
             .max_message_size(RELAY_PIPE_BYTES);
-        // In flight from here, before the draining check: admission is two
+        // In flight from here, before the check of the phase: admission is two
         // store round trips, and an upgrade inside them when the drain starts
         // must be waited for, not raced. Every refusal below drops the guard.
         let in_flight = self.in_flight.token();
 
         // Nothing new once the process is stopping; the sessions already
         // running finish, and the balancer has been told by the health check.
-        if self.draining.load(Ordering::SeqCst) {
+        if self.stopping() {
             tracing::info!(%peer, "ProxyMode: upgrade refused, notary is draining");
             return (StatusCode::SERVICE_UNAVAILABLE, "notary is draining")
                 .into_response();

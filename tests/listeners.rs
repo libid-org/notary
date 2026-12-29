@@ -340,6 +340,42 @@ async fn a_connection_without_a_request_is_closed_at_the_setup_deadline() {
     handle.shutdown();
 }
 
+/// `shutdown` refuses the upgrade of a connection accepted before it, and
+/// leaves the session that is running alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_refuses_a_late_upgrade_and_leaves_a_running_session() {
+    let (handle, _) = common::start_server(|ws_port| {
+        parse(&["--ws-port", &ws_port.to_string(), "--internal-proxy-route"])
+    })
+    .await;
+    let addr = handle.ws_local_addr().unwrap();
+    let mut running = ws_session(&internal_url(addr), None).await;
+
+    let mut late = TcpStream::connect(addr).await.unwrap();
+    // Connections are accepted in order: once a later one is answered, `late`
+    // is past the listener.
+    assert_eq!(health(addr.port()).await, Some(200));
+    handle.shutdown();
+    late.write_all(
+        b"GET /internal/notarize-proxy HTTP/1.1\r\n\
+          Host: notary\r\n\
+          Connection: Upgrade\r\n\
+          Upgrade: websocket\r\n\
+          Sec-WebSocket-Version: 13\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .await
+    .unwrap();
+
+    let reply = late.until_closed(Duration::from_secs(5)).await;
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    assert!(reply.ends_with("notary is draining"), "{reply}");
+    assert!(
+        running.holds(Duration::from_millis(200)).await,
+        "the running session was cut off by the shutdown"
+    );
+}
+
 /// The public port speaks HTTP/1.1 only: the HTTP/2 preface ends the
 /// connection without a reply, at once.
 #[tokio::test(flavor = "multi_thread")]
