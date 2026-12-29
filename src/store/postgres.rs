@@ -916,12 +916,12 @@ mod tests {
 
     /// One connection over a [`Line`].
     #[derive(Clone)]
-    struct Connection {
+    struct Piped {
         database: (String, u16),
         heard: tokio::sync::watch::Receiver<bool>,
     }
 
-    impl Connection {
+    impl Piped {
         /// Carries `client`'s bytes until the line falls silent, then holds
         /// both ends open.
         async fn carry(mut self, mut client: TcpStream) {
@@ -947,7 +947,7 @@ mod tests {
             url.set_host(Some("127.0.0.1")).unwrap();
             url.set_port(Some(here.port())).unwrap();
             let (silent, heard) = tokio::sync::watch::channel(false);
-            let connection = Connection { database, heard };
+            let connection = Piped { database, heard };
             tokio::spawn(async move {
                 loop {
                     let (client, _) = listener.accept().await.unwrap();
