@@ -204,7 +204,7 @@ impl NotaryState {
             }
             Tier::Public => match self.admit_public_upgrade(peer, &headers).await {
                 Ok(client) => Some(client),
-                Err(refusal) => return refusal,
+                Err(refusal) => return *refusal,
             },
         };
 
@@ -221,7 +221,7 @@ impl NotaryState {
         &self,
         peer: SocketAddr,
         headers: &HeaderMap,
-    ) -> std::result::Result<ClientKey, Response> {
+    ) -> std::result::Result<ClientKey, Box<Response>> {
         // Who this session counts against. A refusal here is a refusal, never a
         // fallback to the socket peer: behind a load balancer that peer is the
         // balancer, so falling back would quietly turn the per-client cap into a
@@ -230,7 +230,9 @@ impl NotaryState {
             Ok(client) => client,
             Err(reason) => {
                 tracing::info!(%peer, %reason, "ProxyMode: upgrade refused, client unidentified");
-                return Err((StatusCode::BAD_REQUEST, reason.to_string()).into_response());
+                return Err(Box::new(
+                    (StatusCode::BAD_REQUEST, reason.to_string()).into_response(),
+                ));
             }
         };
 
@@ -241,7 +243,7 @@ impl NotaryState {
         // bytes, so an upgraded socket that stays silent holds nothing.
         if self.proxy_sessions.available_permits() == 0 {
             tracing::info!(%peer, "ProxyMode: all session slots busy; upgrade refused with 503");
-            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
         }
 
         // Upgrades are counted now, bytes when the session ends. A store that
@@ -249,16 +251,17 @@ impl NotaryState {
         // outage is a limit an attacker can switch off.
         let store_down = |error: store::StoreError| {
             tracing::warn!(%peer, %client, %error, "ProxyMode: upgrade refused, limits store unavailable");
-            (StatusCode::SERVICE_UNAVAILABLE, "limits store unavailable").into_response()
+            let answer = (StatusCode::SERVICE_UNAVAILABLE, "limits store unavailable");
+            Box::new(answer.into_response())
         };
         let too_many = |what: &str| {
             tracing::info!(%peer, %client, window = what, "ProxyMode: upgrade refused with 429, window full");
-            (
+            let answer = (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(RETRY_AFTER, RETRY_AFTER_SECS)],
                 format!("too many {what} from this client; retry later"),
-            )
-                .into_response()
+            );
+            Box::new(answer.into_response())
         };
         if !self.per_ip_upgrades.is_empty() {
             match self
