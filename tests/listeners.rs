@@ -340,8 +340,8 @@ async fn a_connection_without_a_request_is_closed_at_the_setup_deadline() {
     handle.shutdown();
 }
 
-/// `shutdown` refuses the upgrade of a connection accepted before it, and
-/// leaves the session that is running alone.
+/// `shutdown` refuses an upgrade whose request had begun before it, and leaves
+/// the session that is running alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_refuses_a_late_upgrade_and_leaves_a_running_session() {
     let (handle, _) = common::start_server(|ws_port| {
@@ -352,14 +352,15 @@ async fn shutdown_refuses_a_late_upgrade_and_leaves_a_running_session() {
     let mut running = ws_session(&internal_url(addr), None).await;
 
     let mut late = TcpStream::connect(addr).await.unwrap();
-    // Connections are accepted in order: once a later one is answered, `late`
-    // is past the listener.
-    assert_eq!(health(addr.port()).await, Some(200));
+    late.write_all(b"GET /internal/notarize-proxy HTTP/1.1\r\nHost: notary\r\n")
+        .await
+        .unwrap();
+    // A connection that has sent nothing is closed without an answer, and
+    // nothing says when the server has read these lines.
+    sleep(Duration::from_millis(200)).await;
     handle.shutdown();
     late.write_all(
-        b"GET /internal/notarize-proxy HTTP/1.1\r\n\
-          Host: notary\r\n\
-          Connection: Upgrade\r\n\
+        b"Connection: Upgrade\r\n\
           Upgrade: websocket\r\n\
           Sec-WebSocket-Version: 13\r\n\
           Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
