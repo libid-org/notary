@@ -4199,7 +4199,6 @@ name = "notary"
 version = "0.7.2"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
  "clap",
  "futures-util",

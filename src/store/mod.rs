@@ -33,9 +33,16 @@ use libid_limits::ClientKey;
 pub use libid_limits::WindowLimits;
 use url::Url;
 
+#[cfg(test)]
+mod fake;
 mod memory;
 mod postgres;
 
+#[cfg(test)]
+pub use fake::{
+    FakeStore,
+    Gate,
+};
 pub use memory::MemoryStore;
 pub use postgres::PostgresStore;
 
@@ -178,9 +185,9 @@ impl fmt::Display for LimitsStoreSpec {
 pub enum Store {
     Memory(Arc<MemoryStore>),
     Postgres(Arc<PostgresStore>),
-    /// A test double, chosen at run time, so it is boxed.
+    /// A test double.
     #[cfg(test)]
-    Fake(Arc<dyn FakeStore>),
+    Fake(FakeStore),
 }
 
 impl Store {
@@ -198,11 +205,6 @@ impl Store {
     /// Counts kept in this process only.
     pub fn memory() -> Self {
         Self::Memory(Arc::new(MemoryStore::new()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fake(store: impl FakeStore) -> Self {
-        Self::Fake(Arc::new(store))
     }
 }
 
@@ -306,62 +308,6 @@ impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.describe())
     }
-}
-
-/// [`LimitStore`] for a test double: the same calls, boxed, because which
-/// double a test wants is decided at run time.
-#[cfg(test)]
-#[async_trait::async_trait]
-pub trait FakeStore: Send + Sync + 'static {
-    /// A lease for `client` if fewer than `limit` are live; `None` if not.
-    /// The lease expires by itself after `ttl`.
-    async fn try_lease(
-        &self,
-        client: &ClientKey,
-        limit: usize,
-        ttl: Duration,
-    ) -> Result<Option<LeaseId>, StoreError>;
-
-    /// Give a lease back. Releasing an expired or unknown lease is not an
-    /// error.
-    async fn release(&self, lease: &LeaseId) -> Result<(), StoreError>;
-
-    /// Count `units` of `dimension` for `client` if every window in `limits`
-    /// still has room for them; `Ok(false)` and nothing counted otherwise.
-    /// Empty `limits` always fits.
-    async fn count(
-        &self,
-        client: &ClientKey,
-        dimension: Dimension,
-        units: u64,
-        limits: &WindowLimits,
-    ) -> Result<bool, StoreError>;
-
-    /// Whether `units` more of `dimension` would fit, counting nothing.
-    async fn would_fit(
-        &self,
-        client: &ClientKey,
-        dimension: Dimension,
-        units: u64,
-        limits: &WindowLimits,
-    ) -> Result<bool, StoreError>;
-
-    /// Record `units` of `dimension` whether or not they fit. For what has
-    /// already happened -- bytes a finished session relayed.
-    async fn charge(
-        &self,
-        client: &ClientKey,
-        dimension: Dimension,
-        units: u64,
-        limits: &WindowLimits,
-    ) -> Result<(), StoreError>;
-
-    /// Drop expired leases and windows nothing will read again. Returns how
-    /// many rows went. Safe to run from every replica at once.
-    async fn sweep(&self) -> Result<u64, StoreError>;
-
-    /// One line for the startup log.
-    fn describe(&self) -> String;
 }
 
 /// A Postgres URL that prints with its password masked: the one in the user

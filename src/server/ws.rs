@@ -900,13 +900,13 @@ fn driver_finished_early<T, E: std::fmt::Display>(
 }
 
 #[cfg(test)]
+mod browser;
+
+#[cfg(test)]
 mod tests {
     use crate::{
         error::Error,
-        limits::{
-            RELAY_PIPE_BYTES,
-            RELAY_READ_BYTES,
-        },
+        limits::RELAY_PIPE_BYTES,
         server::tests::{
             fixture_request,
             test_signer,
@@ -920,7 +920,6 @@ mod tests {
         tls_commit::proxy::ProxyTlsConfig,
     };
     use tokio::{
-        io,
         io::duplex,
         time,
         time::timeout,
@@ -929,15 +928,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn proxy_protocol_returns_attestation_on_the_reclaimed_websocket() {
         use std::{
-            net::SocketAddr,
             sync::Arc,
             time::Duration,
         };
 
-        use futures_util::{
-            SinkExt,
-            StreamExt,
-        };
         use libid_transcript::AttestationWire;
         use tlsn_sdk_core::{
             ProverConfig,
@@ -949,27 +943,21 @@ mod tests {
             SERVER_DOMAIN,
         };
         use tokio::{
-            io::{
-                AsyncReadExt,
-                AsyncWriteExt,
-            },
+            io::AsyncReadExt,
             net::TcpListener,
-            sync::{
-                mpsc,
-                Semaphore,
-            },
-        };
-        use tokio_tungstenite::{
-            connect_async,
-            tungstenite::Message as WsMessage,
+            sync::Semaphore,
         };
         use tokio_util::compat::TokioAsyncReadCompatExt;
 
         use super::{
+            browser::{
+                browser,
+                serve,
+                End,
+            },
             NotaryState,
             Tier,
         };
-        use crate::server::routes::router;
 
         let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
         let prover_config = ProverConfig::builder(SERVER_DOMAIN)
@@ -990,58 +978,8 @@ mod tests {
         state.proxy_server_addr = Some(target_addr);
         // The protocol is the same on both tiers; the internal route asks
         // nothing about the client.
-        let notary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let notary_addr = notary_listener.local_addr().unwrap();
-        let notary_task = tokio::spawn(async move {
-            axum::serve(
-                notary_listener,
-                router(state, true).into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
-
-        let (websocket, _) =
-            connect_async(format!("ws://{notary_addr}{}", Tier::Internal.route()))
-                .await
-                .unwrap();
-        let (mut ws_tx, mut ws_rx) = websocket.split();
-        let (browser_io, pump_io) = duplex(RELAY_PIPE_BYTES);
-        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
-        let pump_task = tokio::spawn(async move {
-            let (mut pipe_reader, mut pipe_writer) = io::split(pump_io);
-            let ws_to_pipe = async {
-                while let Some(message) = ws_rx.next().await {
-                    match message.unwrap() {
-                        WsMessage::Binary(data) => {
-                            frame_tx.send(data.to_vec()).unwrap();
-                            pipe_writer.write_all(&data).await.unwrap();
-                        }
-                        WsMessage::Close(_) => {
-                            pipe_writer.shutdown().await.unwrap();
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            };
-            let pipe_to_ws = async {
-                let mut buf = vec![0u8; RELAY_READ_BYTES];
-                loop {
-                    match pipe_reader.read(&mut buf).await.unwrap() {
-                        0 => break,
-                        n => ws_tx
-                            .send(WsMessage::Binary(buf[..n].to_vec().into()))
-                            .await
-                            .unwrap(),
-                    }
-                }
-            };
-            tokio::select! {
-                _ = ws_to_pipe => {}
-                _ = pipe_to_ws => {}
-            }
-        });
+        let (notary_addr, notary_task) = serve(state).await;
+        let (browser_io, pump) = browser(notary_addr, Tier::Internal).await;
 
         let protocol = async {
             let mut prover = SdkProver::new(prover_config).unwrap();
@@ -1083,12 +1021,9 @@ mod tests {
         timeout(Duration::from_secs(30), protocol)
             .await
             .expect("local ProxyMode smoke timed out");
-        pump_task.await.unwrap();
-        let mut frames = Vec::new();
-        while let Ok(frame) = frame_rx.try_recv() {
-            frames.push(frame);
-        }
-        let attestation_frame = frames.last().expect("missing attestation message");
+        let seen = pump.await.unwrap();
+        assert_eq!(seen.end, End::Clean);
+        let attestation_frame = seen.binary.last().expect("missing attestation message");
         let declared_len =
             u32::from_be_bytes(attestation_frame[..4].try_into().unwrap()) as usize;
         assert_eq!(declared_len, attestation_frame.len() - 4);
@@ -1264,9 +1199,7 @@ mod tests {
     /// `tests/resource_limits.rs`, through the public surface.)
     mod limits {
         use std::{
-            iter::StepBy,
             net::SocketAddr,
-            ops::Range,
             sync::Arc,
             time::Duration,
         };
@@ -1286,18 +1219,7 @@ mod tests {
             SERVER_DOMAIN,
         };
         use tokio::{
-            io,
-            io::{
-                duplex,
-                AsyncReadExt,
-                AsyncWriteExt,
-                DuplexStream,
-            },
             net::TcpListener,
-            sync::{
-                Notify,
-                Semaphore,
-            },
             task::JoinHandle,
             time::{
                 sleep,
@@ -1307,11 +1229,6 @@ mod tests {
         use tokio_tungstenite::{
             connect_async,
             tungstenite::{
-                client::IntoClientRequest,
-                http::{
-                    HeaderValue,
-                    Request,
-                },
                 protocol::frame::coding::CloseCode,
                 Message as WsMessage,
             },
@@ -1319,234 +1236,32 @@ mod tests {
         use tokio_util::compat::TokioAsyncReadCompatExt;
 
         use super::super::{
+            browser::{
+                browser,
+                corrupted,
+                serve,
+                upgrade_from,
+                BrowserSide,
+                End,
+            },
             AttestationWire,
-            ClientKey,
             NotaryState,
             Tier,
         };
         use crate::{
-            limits::{
-                RELAY_PIPE_BYTES,
-                RELAY_READ_BYTES,
-            },
-            server::{
-                routes::router,
-                tests::{
-                    fixture_request,
-                    test_signer,
-                    Attested as _,
-                    ONE_SESSION_AT_A_TIME,
-                },
+            server::tests::{
+                fixture_request,
+                test_signer,
+                Attested as _,
+                ONE_SESSION_AT_A_TIME,
             },
             store::{
-                Dimension,
                 FakeStore,
-                LeaseId,
+                Gate,
                 Store,
-                StoreError,
                 WindowLimits,
             },
         };
-
-        /// What the browser saw of one ProxyMode WebSocket: every binary
-        /// message, and the close frame if the notary sent one.
-        struct BrowserSide {
-            binary: Vec<Vec<u8>>,
-            close: Option<(u16, String)>,
-        }
-
-        impl Tier {
-            /// The client a session on it is opened as: named in
-            /// `X-Forwarded-For` on the public route, as the load balancer
-            /// would; nothing on the internal route, which refuses the header.
-            fn test_client(self) -> Option<&'static str> {
-                match self {
-                    Tier::Public => Some("203.0.113.7"),
-                    Tier::Internal => None,
-                }
-            }
-        }
-
-        /// The upgrade request for `tier`'s route on `notary_addr`, naming
-        /// the client in `X-Forwarded-For` when the tier has one.
-        fn upgrade_from(notary_addr: SocketAddr, tier: Tier) -> Request<()> {
-            let mut request = format!("ws://{notary_addr}{}", tier.route())
-                .into_client_request()
-                .unwrap();
-            if let Some(client) = tier.test_client() {
-                request
-                    .headers_mut()
-                    .insert("x-forwarded-for", HeaderValue::from_str(client).unwrap());
-            }
-            request
-        }
-
-        /// Open a ProxyMode WebSocket on `tier`'s route and pump it to and
-        /// from a duplex the prover drives, the way tlsn_wasm's transport
-        /// does in the browser.
-        async fn browser(
-            notary_addr: SocketAddr,
-            tier: Tier,
-        ) -> (DuplexStream, JoinHandle<BrowserSide>) {
-            let (websocket, _) = connect_async(upgrade_from(notary_addr, tier))
-                .await
-                .unwrap();
-            let (mut ws_tx, mut ws_rx) = websocket.split();
-            let (browser_io, pump_io) = duplex(RELAY_PIPE_BYTES);
-            let pump = tokio::spawn(async move {
-                let (mut pipe_reader, mut pipe_writer) = io::split(pump_io);
-                let mut seen = BrowserSide {
-                    binary: Vec::new(),
-                    close: None,
-                };
-                let ws_to_pipe = async {
-                    while let Some(message) = ws_rx.next().await {
-                        match message.unwrap() {
-                            WsMessage::Binary(data) => {
-                                seen.binary.push(data.to_vec());
-                                if pipe_writer.write_all(&data).await.is_err() {
-                                    break;
-                                }
-                            }
-                            WsMessage::Close(frame) => {
-                                seen.close = frame.map(|frame| {
-                                    (u16::from(frame.code), frame.reason.to_string())
-                                });
-                                let _ = pipe_writer.shutdown().await;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    seen
-                };
-                let pipe_to_ws = async {
-                    let mut buf = vec![0u8; RELAY_READ_BYTES];
-                    loop {
-                        match pipe_reader.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if ws_tx
-                                    .send(WsMessage::Binary(buf[..n].to_vec().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                        // Keep reading the socket until the notary closes it.
-                    }
-                    std::future::pending::<BrowserSide>().await
-                };
-                tokio::select! {
-                    seen = ws_to_pipe => seen,
-                    seen = pipe_to_ws => seen,
-                }
-            });
-            (browser_io, pump)
-        }
-
-        /// Serve `router(state, true)` -- both routes -- on an ephemeral
-        /// port; the task is aborted by the test that spawned it.
-        async fn serve(state: NotaryState) -> (SocketAddr, JoinHandle<()>) {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let task = tokio::spawn(async move {
-                axum::serve(
-                    listener,
-                    router(state, true)
-                        .into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .await
-                .unwrap();
-            });
-            (addr, task)
-        }
-
-        /// A store whose every call parks until the test lets it go, so the
-        /// notary can be looked at while admission is in progress. Once let
-        /// go, everything fits.
-        struct Gate {
-            entered: Notify,
-            go: Semaphore,
-        }
-
-        impl Gate {
-            fn new() -> Arc<Self> {
-                Arc::new(Self {
-                    entered: Notify::new(),
-                    go: Semaphore::new(0),
-                })
-            }
-
-            async fn park(&self) {
-                self.entered.notify_one();
-                self.go.acquire().await.expect("never closed").forget();
-            }
-        }
-
-        struct ParkedStore(Arc<Gate>);
-
-        #[async_trait::async_trait]
-        impl FakeStore for ParkedStore {
-            async fn try_lease(
-                &self,
-                _: &ClientKey,
-                _: usize,
-                _: Duration,
-            ) -> Result<Option<LeaseId>, StoreError> {
-                self.0.park().await;
-                Ok(Some(LeaseId::new()))
-            }
-
-            async fn release(&self, _: &LeaseId) -> Result<(), StoreError> {
-                self.0.park().await;
-                Ok(())
-            }
-
-            async fn count(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<bool, StoreError> {
-                self.0.park().await;
-                Ok(true)
-            }
-
-            async fn would_fit(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<bool, StoreError> {
-                self.0.park().await;
-                Ok(true)
-            }
-
-            async fn charge(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<(), StoreError> {
-                self.0.park().await;
-                Ok(())
-            }
-
-            async fn sweep(&self) -> Result<u64, StoreError> {
-                self.0.park().await;
-                Ok(0)
-            }
-
-            fn describe(&self) -> String {
-                "parked".into()
-            }
-        }
 
         /// An upgrade is in flight from before its admission -- two store
         /// round trips -- so a drain that starts meanwhile waits for it
@@ -1556,7 +1271,7 @@ mod tests {
         async fn an_upgrade_counts_as_in_flight_while_admission_runs() {
             let gate = Gate::new();
             let mut state = NotaryState::for_tests(test_signer().await);
-            state.limits = Store::fake(ParkedStore(Arc::clone(&gate)));
+            state.limits = Store::Fake(FakeStore::parked(&gate));
             let in_flight = state.in_flight.clone();
             let (notary_addr, notary_task) = serve(state).await;
 
@@ -1576,7 +1291,7 @@ mod tests {
 
             // Let admission through; the socket is dropped unstarted, and
             // the handler's return takes the connection out of flight.
-            gate.go.add_permits(2);
+            gate.open();
             let (socket, _) = upgrade.await.unwrap();
             drop(socket);
             let idle = async {
@@ -1631,10 +1346,9 @@ mod tests {
             })
             .await
             .expect("the notary neither failed the request nor closed the WebSocket");
-            let (code, reason) = seen.close.expect("closed without a close frame");
             assert_eq!(
-                (code, reason.as_str()),
-                (u16::from(CloseCode::Error), "UPSTREAM_CONNECT_FAILED")
+                seen.end,
+                End::Closed(CloseCode::Error.into(), "UPSTREAM_CONNECT_FAILED".into())
             );
             for frame in &seen.binary {
                 let attested = frame.len() >= 4
@@ -1648,37 +1362,6 @@ mod tests {
             }
             notary_task.abort();
             drop(session_slot);
-        }
-
-        /// `browser_io` with one bit flipped in each byte of `at` that the prover
-        /// sends, as a prover that computes wrong values would send them.
-        fn corrupted(browser_io: DuplexStream, at: StepBy<Range<usize>>) -> DuplexStream {
-            let (prover_io, corrupting_io) = duplex(RELAY_PIPE_BYTES);
-            tokio::spawn(async move {
-                let (mut from_prover, mut to_prover) = io::split(corrupting_io);
-                let (mut from_notary, mut to_notary) = io::split(browser_io);
-                let upstream = async {
-                    let mut sent = 0;
-                    let mut buf = vec![0u8; RELAY_READ_BYTES];
-                    while let Ok(n @ 1..) = from_prover.read(&mut buf).await {
-                        for flipped in at.clone() {
-                            if (sent..sent + n).contains(&flipped) {
-                                buf[flipped - sent] ^= 1;
-                            }
-                        }
-                        sent += n;
-                        if to_notary.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                };
-                let downstream = async {
-                    let _ = io::copy(&mut from_notary, &mut to_prover).await;
-                    let _ = to_prover.shutdown().await;
-                };
-                tokio::join!(upstream, downstream);
-            });
-            prover_io
         }
 
         /// A setup the verifier refuses ends with code 1011 and a fixed reason,
@@ -1721,8 +1404,8 @@ mod tests {
             .await
             .expect("the notary neither failed the setup nor closed the WebSocket");
             assert_eq!(
-                seen.close,
-                Some((u16::from(CloseCode::Error), "SETUP_FAILED".to_string()))
+                seen.end,
+                End::Closed(CloseCode::Error.into(), "SETUP_FAILED".into())
             );
 
             notary_task.abort();
@@ -1792,7 +1475,9 @@ mod tests {
             })
             .await
             .expect("the notary neither failed the request nor closed the WebSocket");
-            let (code, reason) = seen.close.expect("closed without a close frame");
+            let End::Closed(code, reason) = seen.end else {
+                panic!("closed without a reason: {:?}", seen.end);
+            };
             assert_eq!(code, u16::from(CloseCode::Policy), "reason: {reason}");
             assert!(
                 reason.starts_with("PROXY_DATA_CAP_EXCEEDED: relayed "),
@@ -1829,6 +1514,17 @@ mod tests {
                 .send()
                 .await
                 .expect("the notary answers the upgrade")
+        }
+
+        /// The first answer that refuses an upgrade, asked for again and again.
+        async fn refused_upgrade(notary_addr: SocketAddr) -> reqwest::Response {
+            loop {
+                let response = upgrade_request(notary_addr).await;
+                if response.status() != 101 {
+                    return response;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
         }
 
         /// One complete ProxyMode session against the fixture server, on
@@ -1888,24 +1584,11 @@ mod tests {
             state.per_ip_upgrades = WindowLimits::default();
             let (notary_addr, seen, notary_task) =
                 complete_session(Tier::Public, state).await;
-            assert!(
-                seen.close.is_none(),
-                "the session did not end cleanly: {:?}",
-                seen.close
-            );
+            assert_eq!(seen.end, End::Clean, "the session did not end cleanly");
 
             // The charge lands as the handler returns, a moment after the
             // browser saw its close frame.
-            let refused = async {
-                loop {
-                    let response = upgrade_request(notary_addr).await;
-                    if response.status() != 101 {
-                        return response;
-                    }
-                    sleep(Duration::from_millis(20)).await;
-                }
-            };
-            let refused = timeout(Duration::from_secs(5), refused)
+            let refused = timeout(Duration::from_secs(5), refused_upgrade(notary_addr))
                 .await
                 .expect("the bytes window never refused an upgrade");
             assert_eq!(refused.status(), 429);
@@ -1917,121 +1600,6 @@ mod tests {
             drop(session_slot);
         }
 
-        /// A store that answers nothing but errors.
-        struct DownStore;
-
-        #[async_trait::async_trait]
-        impl FakeStore for DownStore {
-            async fn try_lease(
-                &self,
-                _: &ClientKey,
-                _: usize,
-                _: Duration,
-            ) -> Result<Option<LeaseId>, StoreError> {
-                Err(StoreError("down".into()))
-            }
-
-            async fn release(&self, _: &LeaseId) -> Result<(), StoreError> {
-                Err(StoreError("down".into()))
-            }
-
-            async fn count(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<bool, StoreError> {
-                Err(StoreError("down".into()))
-            }
-
-            async fn would_fit(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<bool, StoreError> {
-                Err(StoreError("down".into()))
-            }
-
-            async fn charge(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<(), StoreError> {
-                Err(StoreError("down".into()))
-            }
-
-            async fn sweep(&self) -> Result<u64, StoreError> {
-                Err(StoreError("down".into()))
-            }
-
-            fn describe(&self) -> String {
-                "down".into()
-            }
-        }
-
-        /// A store the internal route must never reach: every call panics,
-        /// and a panic in the handler ends the session.
-        struct PanickingStore;
-
-        #[async_trait::async_trait]
-        impl FakeStore for PanickingStore {
-            async fn try_lease(
-                &self,
-                _: &ClientKey,
-                _: usize,
-                _: Duration,
-            ) -> Result<Option<LeaseId>, StoreError> {
-                panic!("the internal route asked the store for a lease")
-            }
-
-            async fn release(&self, _: &LeaseId) -> Result<(), StoreError> {
-                panic!("the internal route released a lease")
-            }
-
-            async fn count(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<bool, StoreError> {
-                panic!("the internal route counted in the store")
-            }
-
-            async fn would_fit(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<bool, StoreError> {
-                panic!("the internal route asked the store for room")
-            }
-
-            async fn charge(
-                &self,
-                _: &ClientKey,
-                _: Dimension,
-                _: u64,
-                _: &WindowLimits,
-            ) -> Result<(), StoreError> {
-                panic!("the internal route charged the store")
-            }
-
-            async fn sweep(&self) -> Result<u64, StoreError> {
-                panic!("the internal route swept the store")
-            }
-
-            fn describe(&self) -> String {
-                "panicking".into()
-            }
-        }
-
         /// A store that cannot answer is a refusal, never a pass: with a
         /// window in force the upgrade itself is refused with 503, naming
         /// the store -- whichever of the two windows is the one in force.
@@ -2039,7 +1607,7 @@ mod tests {
         async fn a_store_that_cannot_answer_refuses_the_upgrade() {
             for (upgrades, bytes) in [("1/1h", ""), ("", "1KB/1h")] {
                 let mut state = NotaryState::for_tests(test_signer().await);
-                state.limits = Store::fake(DownStore);
+                state.limits = Store::Fake(FakeStore::down());
                 state.per_ip_upgrades = upgrades.parse::<WindowLimits>().unwrap();
                 state.per_ip_bytes = bytes.parse::<WindowLimits>().unwrap();
                 let (notary_addr, notary_task) = serve(state).await;
@@ -2059,7 +1627,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_store_that_cannot_answer_refuses_the_session_with_1013() {
             let mut state = NotaryState::for_tests(test_signer().await);
-            state.limits = Store::fake(DownStore);
+            state.limits = Store::Fake(FakeStore::down());
             state.per_ip_upgrades = WindowLimits::default();
             state.per_ip_bytes = WindowLimits::default();
             let (notary_addr, notary_task) = serve(state).await;
@@ -2075,7 +1643,7 @@ mod tests {
                 loop {
                     match socket.next().await {
                         Some(Ok(WsMessage::Close(frame))) => return frame,
-                        Some(Ok(_)) => {}
+                        Some(Ok(_)) => continue,
                         other => panic!("expected a close frame, got {other:?}"),
                     }
                 }
@@ -2096,19 +1664,22 @@ mod tests {
         }
 
         /// The internal route never touches the store: a full session
-        /// completes, attestation and all, against a store that panics on
-        /// every call.
+        /// completes, attestation and all, and nothing was asked of the store
+        /// once its handler returned.
         #[tokio::test(flavor = "multi_thread")]
         async fn the_internal_route_never_touches_the_store() {
             let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
             let mut state = NotaryState::for_tests(test_signer().await);
-            state.limits = Store::fake(PanickingStore);
+            let store = FakeStore::down();
+            state.limits = Store::Fake(store.clone());
+            let in_flight = state.in_flight.clone();
             let (_, seen, notary_task) = complete_session(Tier::Internal, state).await;
-            assert!(
-                seen.close.is_none(),
-                "the session did not end cleanly: {:?}",
-                seen.close
-            );
+            assert_eq!(seen.end, End::Clean, "the session did not end cleanly");
+            in_flight.close();
+            timeout(Duration::from_secs(5), in_flight.wait())
+                .await
+                .expect("the connection never left flight");
+            assert_eq!(store.calls(), [""; 0]);
             notary_task.abort();
             drop(session_slot);
         }
