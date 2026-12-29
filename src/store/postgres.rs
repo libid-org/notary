@@ -461,30 +461,34 @@ mod tests {
         }
     }
 
+    /// Twenty tasks run `race` at once; how many of them got a yes.
+    async fn granted_of_twenty<F>(race: impl Fn() -> F) -> Result<usize, StoreError>
+    where
+        F: Future<Output = Result<bool, StoreError>> + Send + 'static,
+    {
+        let racers: Vec<_> = (0..20).map(|_| tokio::spawn(race())).collect();
+        let mut granted = 0;
+        for racer in racers {
+            granted += usize::from(racer.await.expect("racer ran")?);
+        }
+        Ok(granted)
+    }
+
     impl PostgresStore {
         /// Twenty tasks ask for a lease at once, four allowed; how many got one.
         async fn leases_granted_to_twenty_racers(
             self: &Arc<Self>,
         ) -> Result<usize, StoreError> {
             let client = fresh_client();
-            let racers: Vec<_> = (0..20)
-                .map(|_| {
-                    let store = Arc::clone(self);
-                    tokio::spawn(async move {
-                        once_locked(|| {
-                            store.try_lease(&client, 4, Duration::from_secs(60))
-                        })
-                        .await
-                    })
-                })
-                .collect();
-            let mut granted = 0;
-            for racer in racers {
-                if racer.await.expect("racer ran")?.is_some() {
-                    granted += 1;
+            let ttl = Duration::from_secs(60);
+            granted_of_twenty(|| {
+                let store = Arc::clone(self);
+                async move {
+                    let lease = once_locked(|| store.try_lease(&client, 4, ttl)).await?;
+                    Ok(lease.is_some())
                 }
-            }
-            Ok(granted)
+            })
+            .await
         }
 
         /// Twenty tasks count one upgrade at once, four allowed in the hour;
@@ -494,24 +498,14 @@ mod tests {
         ) -> Result<usize, StoreError> {
             let client = fresh_client();
             let limits = Arc::new("4/1h".parse::<WindowLimits>().unwrap());
-            let racers: Vec<_> = (0..20)
-                .map(|_| {
-                    let (store, limits) = (Arc::clone(self), limits.clone());
-                    tokio::spawn(async move {
-                        once_locked(|| {
-                            store.count(&client, Dimension::Upgrades, 1, &limits)
-                        })
+            granted_of_twenty(|| {
+                let (store, limits) = (Arc::clone(self), Arc::clone(&limits));
+                async move {
+                    once_locked(|| store.count(&client, Dimension::Upgrades, 1, &limits))
                         .await
-                    })
-                })
-                .collect();
-            let mut counted = 0;
-            for racer in racers {
-                if racer.await.expect("racer ran")? {
-                    counted += 1;
                 }
-            }
-            Ok(counted)
+            })
+            .await
         }
     }
 
