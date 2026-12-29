@@ -108,17 +108,14 @@ fn probe_connections_leave_no_live_tasks() {
     );
 }
 
-/// More pongs than the buffers of a loopback connection hold.
+/// How many pings the test sends.
 const PINGS: usize = 100_000;
-/// The largest payload of a ping.
+/// The payload of each.
 const PING_BYTES: usize = 125;
 /// `--connection-deadline-secs` of the notary under test.
 const DEADLINE: Duration = Duration::from_secs(4);
 
-/// A browser that reads nothing fills its connection with the answers to its
-/// pings, so the notary cannot write the end of the session to it. The
-/// session's tasks end with it all the same, at the connection deadline, while
-/// the browser still holds its socket.
+/// The tasks of a session end at the connection deadline at the latest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sessions_tasks_end_with_it() {
     let (handle, _) = common::start_server(|ws_port| {
@@ -148,22 +145,22 @@ async fn a_sessions_tasks_end_with_it() {
     let (mut browser, _) = connect_async(url).await.expect("upgrade");
     for _ in 0..PINGS {
         let ping = Message::Ping(vec![0; PING_BYTES].into());
-        browser.feed(ping).await.expect("the notary reads on");
+        browser.feed(ping).await.expect("sent");
     }
-    // No mux frame starts like this, so the session fails at once.
+    // No session starts like this.
     let garbage = Message::Binary(vec![0xff; 64].into());
-    browser.send(garbage).await.expect("the notary reads on");
+    browser.send(garbage).await.expect("sent");
 
     sleep(DEADLINE / 2).await;
     assert!(
         metrics.num_alive_tasks() > idle,
-        "the session ended before its deadline, so nothing held its end up"
+        "the session is over before its deadline"
     );
     sleep(DEADLINE).await;
     assert_eq!(
         metrics.num_alive_tasks(),
         idle,
-        "tasks of the session outlived it"
+        "a session's tasks end with it"
     );
     drop(browser);
     handle.shutdown();
