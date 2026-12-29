@@ -1380,31 +1380,38 @@ mod tests {
         async fn what_waits_for_a_client_is_bounded() {
             const PINGS: usize = 50_000;
             const PING_BYTES: usize = 125;
+            let ping = |number: usize| format!("{number:0>PING_BYTES$}");
             let state = NotaryState::for_tests(test_signer().await);
             let mut client = in_memory(state, Tier::Internal).await;
 
-            for _ in 0..PINGS {
-                let ping = WsMessage::Ping(vec![0; PING_BYTES].into());
-                client.feed(ping).await.unwrap();
+            for number in 0..PINGS {
+                client
+                    .feed(WsMessage::Ping(ping(number).into()))
+                    .await
+                    .unwrap();
             }
             let last = WsMessage::Ping("last".into());
             client.send(last).await.unwrap();
 
+            // With no room left an answer is dropped, so those before the first
+            // gap are what waited; the later ones were made while this reads.
             let answers = async {
                 let mut waited = 0;
                 loop {
                     match client.next().await.unwrap().unwrap() {
                         WsMessage::Pong(answer) if answer == "last" => return waited,
-                        WsMessage::Pong(answer) => waited += answer.len(),
+                        WsMessage::Pong(answer) if answer == ping(waited) => waited += 1,
+                        WsMessage::Pong(_) => {}
                         other => panic!("not an answer to a ping: {other:?}"),
                     }
                 }
             };
-            let waited = timeout(Duration::from_secs(10), answers)
-                .await
-                .expect("the last ping was not answered");
-            // The pipe holds its own bytes in each direction besides.
-            let bound = CLIENT_BACKLOG_BYTES + 2 * RELAY_PIPE_BYTES;
+            let waited = PING_BYTES
+                * timeout(Duration::from_secs(10), answers)
+                    .await
+                    .expect("the last ping was not answered");
+            // The pipe to the client holds its own bytes besides.
+            let bound = CLIENT_BACKLOG_BYTES + RELAY_PIPE_BYTES;
             assert!(waited <= bound, "{waited} bytes waited, over {bound}");
         }
 
