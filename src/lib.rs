@@ -12,7 +12,7 @@
 //!
 //! The TCP wire listener serves Rust backend provers; the browser-facing
 //! HTTP/WS API (tlsn_wasm compatible) lives on a second port. The crate builds
-//! as a library so tests can embed [`run`]; the prover-side helpers for the
+//! as a library so tests can embed [`server::run_with`]; the prover-side helpers for the
 //! JWKS reading live in the keeper, on libid-rs's primitives.
 
 pub mod cli;
@@ -28,7 +28,4 @@ pub use error::{
     Error,
     Result,
 };
-pub use server::{
-    run,
-    NotaryServerHandle,
-};
+pub use server::NotaryServerHandle;

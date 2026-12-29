@@ -558,6 +558,17 @@ mod tests {
         assert!(!store.would_fit(&c, Dimension::Bytes, 1, &hour).await?);
         assert!(!store.count(&c, Dimension::Bytes, 1, &hour).await?);
 
+        // A charge reaches each window once, though two limits name one.
+        let c = fresh_client();
+        let three = "10/1h,9/1h,10/2h".parse::<WindowLimits>().unwrap();
+        store.charge(&c, Dimension::Bytes, 2, &three).await?;
+        store.charge(&c, Dimension::Bytes, 2, &three).await?;
+        for window in ["5/1h", "5/2h"] {
+            let limits = window.parse::<WindowLimits>().unwrap();
+            assert!(store.would_fit(&c, Dimension::Bytes, 1, &limits).await?);
+            assert!(!store.would_fit(&c, Dimension::Bytes, 2, &limits).await?);
+        }
+
         // No windows, no limit.
         let c = fresh_client();
         let none = WindowLimits::default();

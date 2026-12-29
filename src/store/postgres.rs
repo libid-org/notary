@@ -110,7 +110,7 @@ const DELETE_LEASE: &str = include_str!("sql/delete_lease.sql");
 const SWEEP_LEASES: &str = include_str!("sql/sweep_leases.sql");
 const NOW_SECS: &str = include_str!("sql/now_secs.sql");
 const READ_WINDOW: &str = include_str!("sql/read_window.sql");
-const UPSERT_WINDOW: &str = include_str!("sql/upsert_window.sql");
+const UPSERT_WINDOWS: &str = include_str!("sql/upsert_windows.sql");
 const SWEEP_WINDOWS: &str = include_str!("sql/sweep_windows.sql");
 
 impl From<sqlx::Error> for StoreError {
@@ -259,22 +259,24 @@ where
     Ok(used.map_or(0, |u| u64::try_from(u).unwrap_or(0)))
 }
 
-/// Add `units` to `client`'s `window`.
+/// Add `units` to each of `client`'s `windows`.
 async fn add<'e, E>(
     exec: E,
     client: &str,
     dimension: Dimension,
-    window: &Window,
+    windows: &[Window],
     units: i64,
 ) -> Result<(), StoreError>
 where
     E: Executor<'e, Database = Postgres>,
 {
-    sqlx::query(UPSERT_WINDOW)
+    let secs = windows.iter().map(|w| as_db_units(w.secs));
+    let starts = windows.iter().map(|w| as_db_units(w.start));
+    sqlx::query(UPSERT_WINDOWS)
         .bind(client)
         .bind(dimension.as_str())
-        .bind(as_db_units(window.secs)?)
-        .bind(as_db_units(window.start)?)
+        .bind(secs.collect::<Result<Vec<_>, _>>()?)
+        .bind(starts.collect::<Result<Vec<_>, _>>()?)
         .bind(units)
         .execute(exec)
         .await?;
@@ -338,10 +340,7 @@ impl LimitStore for PostgresStore {
                 return Ok(false);
             }
         }
-        let db_units = as_db_units(units)?;
-        for w in &windows {
-            add(&mut *tx, &client, dimension, w, db_units).await?;
-        }
+        add(&mut *tx, &client, dimension, &windows, as_db_units(units)?).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -378,12 +377,9 @@ impl LimitStore for PostgresStore {
         }
         let db_units = as_db_units(units)?;
         let client = client.to_string();
-        // One transaction: a connection lost mid-way must not leave the
-        // short windows charged and the long ones not.
         let mut tx = self.begin().await?;
-        for w in windows(&mut *tx, limits).await? {
-            add(&mut *tx, &client, dimension, &w, db_units).await?;
-        }
+        let windows = windows(&mut *tx, limits).await?;
+        add(&mut *tx, &client, dimension, &windows, db_units).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -465,52 +461,52 @@ mod tests {
         }
     }
 
-    /// Twenty tasks ask for a lease at once, four allowed; how many got one.
-    async fn leases_granted_to_twenty_racers(
-        store: Arc<PostgresStore>,
-    ) -> Result<usize, StoreError> {
-        let client = fresh_client();
-        let racers: Vec<_> = (0..20)
-            .map(|_| {
-                let store = store.clone();
-                tokio::spawn(async move {
-                    once_locked(|| store.try_lease(&client, 4, Duration::from_secs(60)))
-                        .await
-                })
-            })
-            .collect();
+    /// Twenty tasks run `race` at once; how many of them got a yes.
+    async fn granted_of_twenty<F>(race: impl Fn() -> F) -> Result<usize, StoreError>
+    where
+        F: Future<Output = Result<bool, StoreError>> + Send + 'static,
+    {
+        let racers: Vec<_> = (0..20).map(|_| tokio::spawn(race())).collect();
         let mut granted = 0;
         for racer in racers {
-            if racer.await.expect("racer ran")?.is_some() {
-                granted += 1;
-            }
+            granted += usize::from(racer.await.expect("racer ran")?);
         }
         Ok(granted)
     }
 
-    /// Twenty tasks count one upgrade at once, four allowed in the hour;
-    /// how many were counted.
-    async fn counts_granted_to_twenty_racers(
-        store: Arc<PostgresStore>,
-    ) -> Result<usize, StoreError> {
-        let client = fresh_client();
-        let limits = Arc::new("4/1h".parse::<WindowLimits>().unwrap());
-        let racers: Vec<_> = (0..20)
-            .map(|_| {
-                let (store, limits) = (store.clone(), limits.clone());
-                tokio::spawn(async move {
+    impl PostgresStore {
+        /// Twenty tasks ask for a lease at once, four allowed; how many got one.
+        async fn leases_granted_to_twenty_racers(
+            self: &Arc<Self>,
+        ) -> Result<usize, StoreError> {
+            let client = fresh_client();
+            let ttl = Duration::from_secs(60);
+            granted_of_twenty(|| {
+                let store = Arc::clone(self);
+                async move {
+                    let lease = once_locked(|| store.try_lease(&client, 4, ttl)).await?;
+                    Ok(lease.is_some())
+                }
+            })
+            .await
+        }
+
+        /// Twenty tasks count one upgrade at once, four allowed in the hour;
+        /// how many were counted.
+        async fn counts_granted_to_twenty_racers(
+            self: &Arc<Self>,
+        ) -> Result<usize, StoreError> {
+            let client = fresh_client();
+            let limits = Arc::new("4/1h".parse::<WindowLimits>().unwrap());
+            granted_of_twenty(|| {
+                let (store, limits) = (Arc::clone(self), Arc::clone(&limits));
+                async move {
                     once_locked(|| store.count(&client, Dimension::Upgrades, 1, &limits))
                         .await
-                })
+                }
             })
-            .collect();
-        let mut counted = 0;
-        for racer in racers {
-            if racer.await.expect("racer ran")? {
-                counted += 1;
-            }
+            .await
         }
-        Ok(counted)
     }
 
     #[tokio::test]
@@ -527,7 +523,7 @@ mod tests {
         let Some(store) = store().await? else {
             return Ok(());
         };
-        assert_eq!(leases_granted_to_twenty_racers(Arc::new(store)).await?, 4);
+        assert_eq!(Arc::new(store).leases_granted_to_twenty_racers().await?, 4);
         Ok(())
     }
 
@@ -536,7 +532,7 @@ mod tests {
         let Some(store) = store().await? else {
             return Ok(());
         };
-        assert_eq!(counts_granted_to_twenty_racers(Arc::new(store)).await?, 4);
+        assert_eq!(Arc::new(store).counts_granted_to_twenty_racers().await?, 4);
         Ok(())
     }
 
@@ -612,10 +608,12 @@ mod tests {
             assert_eq!(default, "repeatable read", "the new default did not take");
             let named =
                 |what| move |StoreError(why)| StoreError(format!("{what}: {why}"));
-            let leases = leases_granted_to_twenty_racers(store.clone())
+            let leases = store
+                .leases_granted_to_twenty_racers()
                 .await
                 .map_err(named("leases"))?;
-            let counts = counts_granted_to_twenty_racers(store)
+            let counts = store
+                .counts_granted_to_twenty_racers()
                 .await
                 .map_err(named("counts"))?;
             Ok::<_, StoreError>((leases, counts))
@@ -691,15 +689,16 @@ mod tests {
     }
 
     impl Held {
-        /// Takes the lock in the first half of a second of the database's
-        /// clock: within `lock_timeout` there is time to wait for the next.
+        /// Takes the lock in the middle of a second of the database's clock:
+        /// a call that waits for the next second waits for half of
+        /// `lock_timeout`, so a busy machine does not run it out.
         async fn take(
             store: &PostgresStore,
             client: &ClientKey,
         ) -> Result<Self, StoreError> {
             let mut tx = store.begin().await?;
             sqlx::query(
-                "SELECT pg_sleep(CASE WHEN part < 0.5 THEN 0 ELSE 1 - part END) \
+                "SELECT pg_sleep(CASE WHEN part <= 0.5 THEN 0.5 - part ELSE 1.5 - part END) \
                  FROM (SELECT extract(epoch FROM clock_timestamp()) % 1 AS part) AS clock",
             )
             .execute(&mut *tx)

@@ -73,6 +73,25 @@ impl Session for Socket {
     }
 }
 
+/// An upgrade that the notary refused.
+pub(crate) trait RefusedUpgrade {
+    /// The status, and the seconds that `Retry-After` names, if any.
+    fn status_and_retry(&self) -> (u16, Option<String>);
+}
+
+impl RefusedUpgrade for tungstenite::Error {
+    fn status_and_retry(&self) -> (u16, Option<String>) {
+        let tungstenite::Error::Http(response) = self else {
+            panic!("expected an HTTP refusal, got: {self}");
+        };
+        let retry = response.headers().get("retry-after");
+        (
+            response.status().as_u16(),
+            retry.map(|v| v.to_str().unwrap().into()),
+        )
+    }
+}
+
 /// How many free ports are tried before the start is given up on.
 pub(crate) const TRIES: usize = 16;
 
@@ -98,7 +117,7 @@ pub(crate) async fn start_server(
 ) -> (NotaryServerHandle, u16) {
     for _ in 0..TRIES {
         let port = free_port().await;
-        match server::run(build(port)).await {
+        match server::run_with(build(port), None).await {
             Ok(handle) => return (handle, port),
             Err(error) if is_addr_in_use(&error) => continue,
             Err(error) => panic!("server start: {error}"),

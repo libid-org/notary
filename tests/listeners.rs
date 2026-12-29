@@ -5,6 +5,7 @@
 mod common;
 
 use common::{
+    RefusedUpgrade as _,
     Session as _,
     Socket,
 };
@@ -172,11 +173,12 @@ async fn the_internal_route_refuses_a_proxied_request_and_admits_a_direct_one() 
 /// notary that comes up without the route it was told to serve.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_internal_route_needs_the_public_port() {
-    let error = server::run(parse(&["--ws-port", "0", "--internal-proxy-route"]))
-        .await
-        .err()
-        .expect("--internal-proxy-route with --ws-port 0 must not start")
-        .to_string();
+    let error =
+        server::run_with(parse(&["--ws-port", "0", "--internal-proxy-route"]), None)
+            .await
+            .err()
+            .expect("--internal-proxy-route with --ws-port 0 must not start")
+            .to_string();
     assert!(error.contains("--internal-proxy-route"), "{error}");
     assert!(error.contains("--ws-port 0"), "{error}");
 }
@@ -229,17 +231,7 @@ async fn the_internal_route_counts_nothing_per_client() {
     let refused = session_from(&public, Some("203.0.113.7"))
         .await
         .expect_err("a second public session from one client must be refused");
-    let tungstenite::Error::Http(response) = refused else {
-        panic!("expected an HTTP refusal, got: {refused}");
-    };
-    assert_eq!(response.status(), 429);
-    assert_eq!(
-        response
-            .headers()
-            .get("retry-after")
-            .map(|v| v.to_str().unwrap()),
-        Some("60")
-    );
+    assert_eq!(refused.status_and_retry(), (429, Some("60".into())));
 
     // Still nothing on the internal side has been touched by it.
     for socket in internal_sessions.iter_mut() {
@@ -262,7 +254,7 @@ async fn an_unreachable_limits_store_fails_the_start() {
         "--limits-store",
         "postgres://127.0.0.1:1/x",
     ]);
-    let error = server::run(config)
+    let error = server::run_with(config, None)
         .await
         .err()
         .expect("an unreachable store must not start the notary")

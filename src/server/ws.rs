@@ -39,7 +39,10 @@ use axum::{
     },
 };
 use futures_util::{
-    stream::SplitStream,
+    stream::{
+        SplitSink,
+        SplitStream,
+    },
     FutureExt,
     SinkExt,
     StreamExt,
@@ -71,6 +74,8 @@ use tokio::{
         AsyncWriteExt,
         BufReader,
         DuplexStream,
+        ReadHalf,
+        WriteHalf,
     },
     sync::oneshot,
     task::JoinError,
@@ -387,64 +392,21 @@ impl NotaryState {
         };
 
         let (io_a, io_b) = duplex(RELAY_PIPE_BYTES);
-        let (mut pipe_reader, mut pipe_writer) = io::split(io_a);
+        let (pipe_reader, pipe_writer) = io::split(io_a);
 
         // Keep inbound and outbound ownership separate. Whichever direction ends
         // first must not cancel a write already accepted in the other direction.
         let (end_tx, end_rx) = oneshot::channel::<SessionEnd>();
-        let inbound_task = AbortOnDrop::new(tokio::spawn(async move {
-            // The frame that started the session, put back in front of the rest.
-            if pipe_writer.write_all(&first).await.is_ok() {
-                while let Some(Ok(msg)) = ws_rx.next().await {
-                    match msg {
-                        Message::Binary(data)
-                            if pipe_writer.write_all(&data).await.is_err() =>
-                        {
-                            break
-                        }
-                        Message::Close(_) => break,
-                        _ => {}
-                    }
-                }
-            }
-            // The browser is gone: shut the pipe so the session reads EOF and
-            // frees its slot now. Dropping the write half alone would not -- the
-            // outbound pump's read half keeps the pipe open to the deadline.
-            let _ = pipe_writer.shutdown().await;
-        }));
-        let outbound_task = AbortOnDrop::new(tokio::spawn(async move {
-            let mut buf = vec![0u8; RELAY_READ_BYTES];
-            loop {
-                match pipe_reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if ws_tx
-                            .send(Message::Binary(buf[..n].to_vec().into()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-            }
-
-            // This message boundary is the handoff: TLSNotary may read ahead
-            // within one WebSocket message, but it cannot consume this later one
-            // before its mux has finished.
-            match end_rx.await {
-                Ok(SessionEnd::Attested(frame)) => {
-                    let _ = ws_tx.send(Message::Binary(frame.into())).await;
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                }
-                Ok(SessionEnd::Aborted(close)) => {
-                    let _ = ws_tx.send(Message::Close(Some(close))).await;
-                }
-                Err(_) => {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                }
-            }
-        }));
+        let inbound = Inbound {
+            ws: ws_rx,
+            pipe: pipe_writer,
+        };
+        let inbound_task = AbortOnDrop::new(tokio::spawn(inbound.pump(first)));
+        let outbound = Outbound {
+            ws: ws_tx,
+            pipe: pipe_reader,
+        };
+        let mut outbound_task = AbortOnDrop::new(tokio::spawn(outbound.pump(end_rx)));
 
         let protocol = async {
             let result = match self.run_proxy_verifier_session(io_b, &relayed).await {
@@ -497,7 +459,7 @@ impl NotaryState {
                     Err(error)
                 }
             };
-            if let Err(error) = outbound_task.into_inner().await {
+            if let Err(error) = outbound_task.handle_mut().await {
                 tracing::error!(%error, "ProxyMode WebSocket outbound pump join error");
             }
             result
@@ -721,7 +683,7 @@ impl NotaryState {
 
         let io = match finished_driver {
             Some(res) => res,
-            None => driver_task.into_inner().await,
+            None => driver_task.handle_mut().await,
         }
         .map_err(|e| Error::NotaryServer {
             detail: format!("driver join: {e}"),
@@ -826,6 +788,72 @@ enum SessionEnd {
     Aborted(CloseFrame),
 }
 
+/// What the browser sends, on its way to the session.
+struct Inbound {
+    ws: SplitStream<WebSocket>,
+    pipe: WriteHalf<DuplexStream>,
+}
+
+impl Inbound {
+    /// Relays `first`, the frame that started the session, and all that comes
+    /// after it, until either side is gone.
+    async fn pump(mut self, first: Vec<u8>) {
+        if self.pipe.write_all(&first).await.is_ok() {
+            while let Some(Ok(msg)) = self.ws.next().await {
+                match msg {
+                    Message::Binary(data)
+                        if self.pipe.write_all(&data).await.is_err() =>
+                    {
+                        break
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        // The browser is gone: shut the pipe so the session reads EOF and
+        // frees its slot now. Dropping the write half alone would not -- the
+        // outbound pump's read half keeps the pipe open to the deadline.
+        let _ = self.pipe.shutdown().await;
+    }
+}
+
+/// What the session sends, on its way to the browser.
+struct Outbound {
+    ws: SplitSink<WebSocket, Message>,
+    pipe: ReadHalf<DuplexStream>,
+}
+
+impl Outbound {
+    /// Relays the session until it is over, then ends the WebSocket as `end`
+    /// says.
+    async fn pump(mut self, end: oneshot::Receiver<SessionEnd>) {
+        let mut buf = vec![0u8; RELAY_READ_BYTES];
+        while let Ok(n @ 1..) = self.pipe.read(&mut buf).await {
+            let relayed = Message::Binary(buf[..n].to_vec().into());
+            if self.ws.send(relayed).await.is_err() {
+                return;
+            }
+        }
+
+        // This message boundary is the handoff: TLSNotary may read ahead
+        // within one WebSocket message, but it cannot consume this later one
+        // before its mux has finished.
+        match end.await {
+            Ok(SessionEnd::Attested(frame)) => {
+                let _ = self.ws.send(Message::Binary(frame.into())).await;
+                let _ = self.ws.send(Message::Close(None)).await;
+            }
+            Ok(SessionEnd::Aborted(close)) => {
+                let _ = self.ws.send(Message::Close(Some(close))).await;
+            }
+            Err(_) => {
+                let _ = self.ws.send(Message::Close(None)).await;
+            }
+        }
+    }
+}
+
 /// The browser's half of a session's WebSocket.
 trait Relayed {
     /// Its first relayed bytes, or `None` if the browser went away before sending
@@ -880,7 +908,9 @@ mod tests {
             RELAY_READ_BYTES,
         },
         server::tests::{
+            fixture_request,
             test_signer,
+            Attested as _,
             ONE_SESSION_AT_A_TIME,
         },
     };
@@ -908,16 +938,10 @@ mod tests {
             SinkExt,
             StreamExt,
         };
-        use libid_signer::SignerSource;
-        use libid_transcript::{
-            read_msg,
-            AttestationWire,
-        };
+        use libid_transcript::AttestationWire;
         use tlsn_sdk_core::{
-            HttpRequest,
             ProverConfig,
             ProverMode,
-            Reveal,
             SdkProver,
         };
         use tlsn_server_fixture_certs::{
@@ -939,19 +963,13 @@ mod tests {
             connect_async,
             tungstenite::Message as WsMessage,
         };
-        use tokio_util::compat::{
-            FuturesAsyncReadCompatExt,
-            TokioAsyncReadCompatExt,
-        };
+        use tokio_util::compat::TokioAsyncReadCompatExt;
 
         use super::{
             NotaryState,
             Tier,
         };
         use crate::server::routes::router;
-
-        const TEST_KEY: &str =
-            "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
         let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
         let prover_config = ProverConfig::builder(SERVER_DOMAIN)
@@ -964,11 +982,7 @@ mod tests {
         target_listener.set_nonblocking(true).unwrap();
         let target_addr = target_listener.local_addr().unwrap();
 
-        let signer = SignerSource::from_spec(TEST_KEY)
-            .unwrap()
-            .build_managed(None)
-            .await
-            .unwrap();
+        let signer = test_signer().await;
         let expected_pubkey = signer.compressed_public_key().to_vec();
         let mut state = NotaryState::for_tests(signer);
         state.internal_proxy_sessions = Arc::new(Semaphore::new(1));
@@ -1042,33 +1056,14 @@ mod tests {
                 let (socket, _) = target_listener.accept().await.unwrap();
                 tlsn_server_fixture::bind(socket.compat()).await.unwrap();
             });
-            let response = prover
-                .send_request_proxy(
-                    HttpRequest::get(format!("https://{SERVER_DOMAIN}/bytes?size=16"))
-                        .header("Host", SERVER_DOMAIN)
-                        .header("Connection", "close"),
-                )
-                .await
-                .unwrap();
+            let response = prover.send_request_proxy(fixture_request()).await.unwrap();
             assert_eq!(response.status, 200);
 
-            let transcript = prover.transcript().unwrap();
-            prover
-                .reveal(
-                    Reveal::new()
-                        .sent(0..transcript.sent.len())
-                        .recv(0..transcript.recv.len())
-                        .server_identity(true),
-                    None,
-                )
-                .await
-                .unwrap();
-
-            let mut io = prover.finish().await.unwrap().compat();
+            let (attestation, mut io) = prover.attested().await;
             let AttestationWire {
                 attested_data,
                 notary_signature: signature,
-            } = read_msg(&mut io).await.unwrap();
+            } = attestation;
 
             assert_eq!(
                 &attested_data[..32],
@@ -1280,12 +1275,10 @@ mod tests {
             SinkExt,
             StreamExt,
         };
-        use libid_transcript::read_msg;
         use tlsn_sdk_core::{
             HttpRequest,
             ProverConfig,
             ProverMode,
-            Reveal,
             SdkProver,
         };
         use tlsn_server_fixture_certs::{
@@ -1323,10 +1316,7 @@ mod tests {
                 Message as WsMessage,
             },
         };
-        use tokio_util::compat::{
-            FuturesAsyncReadCompatExt,
-            TokioAsyncReadCompatExt,
-        };
+        use tokio_util::compat::TokioAsyncReadCompatExt;
 
         use super::super::{
             AttestationWire,
@@ -1342,7 +1332,9 @@ mod tests {
             server::{
                 routes::router,
                 tests::{
+                    fixture_request,
                     test_signer,
+                    Attested as _,
                     ONE_SESSION_AT_A_TIME,
                 },
             },
@@ -1624,15 +1616,7 @@ mod tests {
             let mut prover = SdkProver::new(prover_config).unwrap();
             let session = async {
                 prover.setup(browser_io.compat()).await.unwrap();
-                prover
-                    .send_request_proxy(
-                        HttpRequest::get(format!(
-                            "https://{SERVER_DOMAIN}/bytes?size=16"
-                        ))
-                        .header("Host", SERVER_DOMAIN)
-                        .header("Connection", "close"),
-                    )
-                    .await
+                prover.send_request_proxy(fixture_request()).await
             };
             tokio::pin!(session);
 
@@ -1878,30 +1862,10 @@ mod tests {
             let mut prover = SdkProver::new(prover_config).unwrap();
             let session = async {
                 prover.setup(browser_io.compat()).await.unwrap();
-                let response = prover
-                    .send_request_proxy(
-                        HttpRequest::get(format!(
-                            "https://{SERVER_DOMAIN}/bytes?size=16"
-                        ))
-                        .header("Host", SERVER_DOMAIN)
-                        .header("Connection", "close"),
-                    )
-                    .await
-                    .unwrap();
+                let response =
+                    prover.send_request_proxy(fixture_request()).await.unwrap();
                 assert_eq!(response.status, 200);
-                let transcript = prover.transcript().unwrap();
-                prover
-                    .reveal(
-                        Reveal::new()
-                            .sent(0..transcript.sent.len())
-                            .recv(0..transcript.recv.len())
-                            .server_identity(true),
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                let mut io = prover.finish().await.unwrap().compat();
-                let _: AttestationWire = read_msg(&mut io).await.unwrap();
+                prover.attested().await;
             };
             timeout(Duration::from_secs(30), session)
                 .await
