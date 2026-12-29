@@ -1452,10 +1452,6 @@ mod tests {
             let attestation = timeout(Duration::from_secs(30), session).await.unwrap();
             let seen = pump.await.unwrap();
             let sent = seen.binary.last().unwrap().len();
-            println!(
-                "attested data {} bytes, sent as {sent}, bound {CLIENT_BACKLOG_BYTES}",
-                attestation.attested_data.len()
-            );
             assert!(attestation.attested_data.len() > size);
             assert!(2 * sent < CLIENT_BACKLOG_BYTES, "{sent} bytes");
 
