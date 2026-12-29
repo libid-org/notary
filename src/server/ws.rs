@@ -15,6 +15,7 @@ use std::{
         },
         Arc,
     },
+    time::Duration,
 };
 
 use axum::{
@@ -44,6 +45,7 @@ use futures_util::{
         SplitStream,
     },
     FutureExt,
+    Sink,
     SinkExt,
     StreamExt,
 };
@@ -294,7 +296,7 @@ impl NotaryState {
         peer: SocketAddr,
         client: Option<ClientKey>,
     ) {
-        let (mut ws_tx, mut ws_rx) = socket.split();
+        let (ws_tx, mut ws_rx) = socket.split();
 
         // The session starts here, not at the upgrade: a slot is worth spending
         // once there is a session to spend it on.
@@ -310,11 +312,11 @@ impl NotaryState {
                     setup_deadline = ?self.setup_deadline,
                     "ProxyMode: no session data within the setup deadline; closing"
                 );
-                let _ = ws_tx
-                    .send(Message::Close(Some(CloseFrame {
+                ws_tx
+                    .end(CloseFrame {
                         code: CloseCode::Policy.into(),
                         reason: "no session data within the setup deadline".into(),
-                    })))
+                    })
                     .await;
                 return;
             }
@@ -350,22 +352,22 @@ impl NotaryState {
                                 max_sessions = self.max_sessions_per_ip,
                                 "ProxyMode: client already running its maximum sessions; refused with 1013"
                             );
-                            let _ = ws_tx
-                                .send(Message::Close(Some(CloseFrame {
+                            ws_tx
+                                .end(CloseFrame {
                                     code: CloseCode::Again.into(),
                                     reason: "too many sessions from this client; retry"
                                         .into(),
-                                })))
+                                })
                                 .await;
                             return;
                         }
                         Err(error) => {
                             tracing::warn!(%peer, %client, %error, "ProxyMode: session refused, limits store unavailable");
-                            let _ = ws_tx
-                                .send(Message::Close(Some(CloseFrame {
+                            ws_tx
+                                .end(CloseFrame {
                                     code: CloseCode::Again.into(),
                                     reason: "limits store unavailable".into(),
-                                })))
+                                })
                                 .await;
                             return;
                         }
@@ -379,11 +381,11 @@ impl NotaryState {
         // Held for the session lifetime; dropping it returns the slot.
         let Ok(permit) = Arc::clone(pool).try_acquire_owned() else {
             tracing::info!(%peer, "ProxyMode: all session slots busy; session refused with 1013");
-            let _ = ws_tx
-                .send(Message::Close(Some(CloseFrame {
+            ws_tx
+                .end(CloseFrame {
                     code: CloseCode::Again.into(),
                     reason: "notary is at capacity; retry".into(),
-                })))
+                })
                 .await;
             if let Some(accounting) = accounting {
                 accounting.settle().await;
@@ -854,6 +856,21 @@ impl Outbound {
     }
 }
 
+/// How long the close frame of a connection without a session may take.
+const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+
+/// The sending half of a WebSocket on which no session runs.
+trait Ending {
+    /// Sends `close` and drops this half, within [`CLOSE_LIMIT`].
+    async fn end(self, close: CloseFrame);
+}
+
+impl<S: Sink<Message> + Unpin> Ending for S {
+    async fn end(mut self, close: CloseFrame) {
+        let _ = timeout(CLOSE_LIMIT, self.send(Message::Close(Some(close)))).await;
+    }
+}
+
 /// The browser's half of a session's WebSocket.
 trait Relayed {
     /// Its first relayed bytes, or `None` if the browser went away before sending
@@ -901,6 +918,10 @@ fn driver_finished_early<T, E: std::fmt::Display>(
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        Ending as _,
+        CLOSE_LIMIT,
+    };
     use crate::{
         error::Error,
         limits::{
@@ -914,6 +935,10 @@ mod tests {
             ONE_SESSION_AT_A_TIME,
         },
     };
+    use axum::extract::ws::{
+        CloseFrame,
+        Message,
+    };
     use std::sync::Arc;
     use tlsn::config::{
         prover::ProverConfig,
@@ -922,9 +947,12 @@ mod tests {
     use tokio::{
         io,
         io::duplex,
+        sync::mpsc,
         time,
         time::timeout,
     };
+    use tokio_util::sync::PollSender;
+    use tungstenite::protocol::frame::coding::CloseCode;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn proxy_protocol_returns_attestation_on_the_reclaimed_websocket() {
@@ -1097,6 +1125,33 @@ mod tests {
 
         notary_task.abort();
         drop(session_slot);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ends_at_its_deadline() {
+        // A sink that takes no close frame.
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Message::Text("first".into())).unwrap();
+        let started = time::Instant::now();
+        PollSender::new(tx).end(why()).await;
+        assert_eq!(started.elapsed(), CLOSE_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_whose_close_frame_is_taken_ends_at_once() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let started = time::Instant::now();
+        PollSender::new(tx).end(why()).await;
+        assert_eq!(started.elapsed(), time::Duration::ZERO);
+        assert_eq!(rx.recv().await, Some(Message::Close(Some(why()))));
+        assert_eq!(rx.recv().await, None, "the connection is over");
+    }
+
+    fn why() -> CloseFrame {
+        CloseFrame {
+            code: CloseCode::Again.into(),
+            reason: "notary is at capacity; retry".into(),
+        }
     }
 
     #[tokio::test(start_paused = true)]
