@@ -39,13 +39,7 @@
 use std::{
     net::SocketAddr,
     pin::pin,
-    sync::{
-        atomic::{
-            AtomicBool,
-            Ordering,
-        },
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -106,7 +100,8 @@ mod ws;
 
 use routes::router;
 
-/// How far along the server is in stopping. The listeners watch this.
+/// How far along the server is in stopping. The listeners watch this, and an
+/// upgrade is admitted only while it is `Running`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Accepting everything.
@@ -123,7 +118,6 @@ pub struct NotaryServerHandle {
     local_addr: Option<SocketAddr>,
     ws_local_addr: Option<SocketAddr>,
     phase: watch::Sender<Phase>,
-    draining: Arc<AtomicBool>,
     /// One token per connection, from admission to the handler's return, so
     /// a drain knows when it is done.
     in_flight: TaskTracker,
@@ -149,7 +143,6 @@ impl NotaryServerHandle {
     /// Stops every listener now, without waiting for the sessions in
     /// flight: what a second stop signal asks for while a drain is running.
     pub fn shutdown(&self) {
-        self.draining.store(true, Ordering::SeqCst);
         let _ = self.phase.send(Phase::Stopped);
     }
 
@@ -164,7 +157,6 @@ impl NotaryServerHandle {
     /// balancer and a 503 looks like what it is. Then it closes too, and
     /// this returns.
     pub async fn drain(&self) {
-        self.draining.store(true, Ordering::SeqCst);
         let _ = self.phase.send(Phase::Draining);
         self.in_flight.close();
         let open = self.in_flight.len();
@@ -250,13 +242,19 @@ struct NotaryState {
     /// else.
     setup_deadline: Duration,
     public_key_hex: String,
-    /// Set once the process has been told to stop: the health check says
-    /// so, and no upgrade is accepted.
-    draining: Arc<AtomicBool>,
+    /// Past `Running`, the health check says so, and no upgrade is accepted.
+    phase: watch::Receiver<Phase>,
     /// The connections a drain waits for.
     /// One token per connection, from admission to the handler's return, so
     /// a drain knows when it is done.
     in_flight: TaskTracker,
+}
+
+impl NotaryState {
+    /// Whether the process has been told to stop.
+    fn stopping(&self) -> bool {
+        *self.phase.borrow() != Phase::Running
+    }
 }
 
 #[cfg(test)]
@@ -282,7 +280,7 @@ impl NotaryState {
             mpc_sessions: Arc::new(Semaphore::new(4)),
             connection_deadline: Duration::from_secs(300),
             setup_deadline: Duration::from_secs(15),
-            draining: Arc::new(AtomicBool::new(false)),
+            phase: watch::channel(Phase::Running).1,
             in_flight: TaskTracker::new(),
         }
     }
@@ -377,6 +375,8 @@ pub async fn run_with(
         limits_store = %limits.describe(),
         "resource limits in force"
     );
+    // Broadcast the phase to the handlers, the listeners and the sweeper.
+    let (phase_tx, phase_rx) = watch::channel(Phase::Running);
     let state = NotaryState {
         signer: Arc::new(signer),
         proxy_sessions: Arc::new(Semaphore::new(config.max_sessions)),
@@ -393,12 +393,9 @@ pub async fn run_with(
         connection_deadline: config.connection_deadline(),
         setup_deadline: config.setup_deadline(),
         public_key_hex,
-        draining: Arc::new(AtomicBool::new(false)),
+        phase: phase_rx,
         in_flight: TaskTracker::new(),
     };
-
-    // Broadcast the phase to the listeners and the sweeper.
-    let (phase_tx, phase_rx) = watch::channel(Phase::Running);
 
     // ── Internal MPC-TLS listener (Rust provers in the cluster) ───────
     // Off unless configured: it has no per-client limits.
@@ -442,7 +439,7 @@ pub async fn run_with(
 
     if let Some(tcp_listener) = tcp_listener {
         let tcp_state = state.clone();
-        let mut tcp_phase = phase_rx.clone();
+        let mut tcp_phase = state.phase.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -482,7 +479,7 @@ pub async fn run_with(
     if let Some(listener) = ws_listener {
         let server = HttpServer {
             app: router(state.clone(), config.internal_proxy_route),
-            phase: phase_rx.clone(),
+            phase: state.phase.clone(),
             header_deadline: state.setup_deadline,
         };
         tokio::spawn(server.serve(listener));
@@ -491,7 +488,7 @@ pub async fn run_with(
     // Expired leases and dead windows go on their own; the sweep only keeps
     // the store from growing. Every replica runs one, which is safe.
     let sweep_store = state.limits.clone();
-    let mut sweep_phase = phase_rx;
+    let mut sweep_phase = state.phase.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -510,7 +507,6 @@ pub async fn run_with(
         local_addr,
         ws_local_addr,
         phase: phase_tx,
-        draining: Arc::clone(&state.draining),
         in_flight: state.in_flight.clone(),
         // A token lives from admission to the handler's return: the setup
         // deadline bounds the first stretch, the connection deadline the

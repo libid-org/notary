@@ -1,7 +1,5 @@
 //! The HTTP routes and the REST handlers.
 
-use std::sync::atomic::Ordering;
-
 use axum::{
     extract::State,
     http::StatusCode,
@@ -67,7 +65,7 @@ async fn info_handler(State(state): State<NotaryState>) -> Json<InfoResponse> {
 /// been told to stop, so the balancer takes this replica out before its
 /// listeners close.
 async fn healthcheck_handler(State(state): State<NotaryState>) -> Response {
-    if state.draining.load(Ordering::SeqCst) {
+    if state.stopping() {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "status": "draining" })),
