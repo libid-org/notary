@@ -691,15 +691,16 @@ mod tests {
     }
 
     impl Held {
-        /// Takes the lock in the first half of a second of the database's
-        /// clock: within `lock_timeout` there is time to wait for the next.
+        /// Takes the lock in the middle of a second of the database's clock:
+        /// a call that waits for the next second waits for half of
+        /// `lock_timeout`, so a busy machine does not run it out.
         async fn take(
             store: &PostgresStore,
             client: &ClientKey,
         ) -> Result<Self, StoreError> {
             let mut tx = store.begin().await?;
             sqlx::query(
-                "SELECT pg_sleep(CASE WHEN part < 0.5 THEN 0 ELSE 1 - part END) \
+                "SELECT pg_sleep(CASE WHEN part <= 0.5 THEN 0.5 - part ELSE 1.5 - part END) \
                  FROM (SELECT extract(epoch FROM clock_timestamp()) % 1 AS part) AS clock",
             )
             .execute(&mut *tx)
