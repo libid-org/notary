@@ -34,6 +34,11 @@ pub const RELAY_READ_BYTES: usize = 1 << 16;
 /// two reads, so one side can fill it while the other drains.
 pub const RELAY_PIPE_BYTES: usize = 2 * RELAY_READ_BYTES;
 
+/// Bytes that may wait to be sent to one WebSocket client. The attestation is
+/// one message and has to fit: the browser client takes 4 KiB sent and 32 KiB
+/// received, which come to at most 150 KB of JSON when all of it is revealed.
+pub const CLIENT_BACKLOG_BYTES: usize = 8 * RELAY_READ_BYTES;
+
 /// Concurrent ProxyMode sessions a pool admits unless configured otherwise.
 pub const DEFAULT_MAX_SESSIONS: usize = 1024;
 
