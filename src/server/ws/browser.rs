@@ -7,6 +7,10 @@ use std::{
     ops::Range,
 };
 
+use axum::{
+    extract::ConnectInfo,
+    Extension,
+};
 use futures_util::{
     stream::{
         SplitSink,
@@ -14,6 +18,11 @@ use futures_util::{
     },
     SinkExt,
     StreamExt,
+};
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::TokioIo,
+    service::TowerToHyperService,
 };
 use libid_tlsn::AbortOnDrop;
 use tokio::{
@@ -33,6 +42,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_tungstenite::{
+    client_async,
     connect_async,
     tungstenite::{
         client::IntoClientRequest,
@@ -190,6 +200,26 @@ pub(super) async fn browser(
         seen
     });
     (browser_io, pump)
+}
+
+/// A client's WebSocket on `tier`'s route over a pipe in memory, where only
+/// the pipe's [`RELAY_PIPE_BYTES`] each way lie between it and the notary.
+pub(super) async fn in_memory(
+    state: NotaryState,
+    tier: Tier,
+) -> WebSocketStream<DuplexStream> {
+    let peer = SocketAddr::from(([127, 0, 0, 1], 7048));
+    let service = router(state, true).layer(Extension(ConnectInfo(peer)));
+    let (client_io, notary_io) = duplex(RELAY_PIPE_BYTES);
+    tokio::spawn(
+        http1::Builder::new()
+            .serve_connection(TokioIo::new(notary_io), TowerToHyperService::new(service))
+            .with_upgrades(),
+    );
+    let (socket, _) = client_async(upgrade_from(peer, tier), client_io)
+        .await
+        .unwrap();
+    socket
 }
 
 /// Serve `router(state, true)` -- both routes -- on an ephemeral

@@ -104,6 +104,7 @@ use crate::{
     limits::{
         CappedIo,
         DataCap,
+        CLIENT_BACKLOG_BYTES,
         RELAY_PIPE_BYTES,
         RELAY_READ_BYTES,
     },
@@ -179,7 +180,8 @@ impl NotaryState {
         // is memory a caller can take before the data cap sees a byte.
         let ws = ws
             .max_frame_size(RELAY_READ_BYTES)
-            .max_message_size(RELAY_PIPE_BYTES);
+            .max_message_size(RELAY_PIPE_BYTES)
+            .max_write_buffer_size(CLIENT_BACKLOG_BYTES);
         // In flight from here, before the check of the phase: admission is two
         // store round trips, and an upgrade inside them when the drain starts
         // must be waited for, not raced. Every refusal below drops the guard.
@@ -846,7 +848,10 @@ impl Outbound {
         // before its mux has finished.
         match end.await {
             Ok(SessionEnd::Attested(frame)) => {
-                let _ = self.ws.send(Message::Binary(frame.into())).await;
+                let bytes = frame.len();
+                if let Err(error) = self.ws.send(Message::Binary(frame.into())).await {
+                    tracing::warn!(bytes, %error, "ProxyMode: attestation not sent");
+                }
                 let _ = self.ws.send(Message::Close(None)).await;
             }
             Ok(SessionEnd::Aborted(close)) => {
@@ -1297,6 +1302,7 @@ mod tests {
             browser::{
                 browser,
                 corrupted,
+                in_memory,
                 serve,
                 upgrade_from,
                 BrowserSide,
@@ -1307,6 +1313,10 @@ mod tests {
             Tier,
         };
         use crate::{
+            limits::{
+                CLIENT_BACKLOG_BYTES,
+                RELAY_PIPE_BYTES,
+            },
             server::tests::{
                 fixture_request,
                 test_signer,
@@ -1362,6 +1372,96 @@ mod tests {
                 .expect("the connection never left flight");
 
             notary_task.abort();
+        }
+
+        /// What waits to be sent to a client that reads nothing stays within
+        /// [`CLIENT_BACKLOG_BYTES`], and the connection goes on when it reads.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn what_waits_for_a_client_is_bounded() {
+            const PINGS: usize = 50_000;
+            const PING_BYTES: usize = 125;
+            let state = NotaryState::for_tests(test_signer().await);
+            let mut client = in_memory(state, Tier::Internal).await;
+
+            for _ in 0..PINGS {
+                let ping = WsMessage::Ping(vec![0; PING_BYTES].into());
+                client.feed(ping).await.unwrap();
+            }
+            let last = WsMessage::Ping("last".into());
+            client.send(last).await.unwrap();
+
+            let answers = async {
+                let mut waited = 0;
+                loop {
+                    match client.next().await.unwrap().unwrap() {
+                        WsMessage::Pong(answer) if answer == "last" => return waited,
+                        WsMessage::Pong(answer) => waited += answer.len(),
+                        other => panic!("not an answer to a ping: {other:?}"),
+                    }
+                }
+            };
+            let waited = timeout(Duration::from_secs(10), answers)
+                .await
+                .expect("the last ping was not answered");
+            // The pipe holds its own bytes in each direction besides.
+            let bound = CLIENT_BACKLOG_BYTES + 2 * RELAY_PIPE_BYTES;
+            assert!(waited <= bound, "{waited} bytes waited, over {bound}");
+        }
+
+        /// The attestation of the largest session that the browser client
+        /// takes, 4 KiB sent and 32 KiB received with all of it revealed,
+        /// arrives and is less than half of [`CLIENT_BACKLOG_BYTES`].
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_largest_attestation_fits_what_may_wait() {
+            const SENT: usize = 4 * 1024;
+            const RECEIVED: usize = 32 * 1024;
+            // What the request and the response hold besides the filler.
+            const HEADERS: usize = 256;
+
+            let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
+            let prover_config = ProverConfig::builder(SERVER_DOMAIN)
+                .mode(ProverMode::Proxy)
+                .root_certs(vec![CA_CERT_DER.to_vec()])
+                .build()
+                .unwrap();
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut state = NotaryState::for_tests(test_signer().await);
+            state.proxy_root_store = Arc::new(prover_config.root_store.clone());
+            state.proxy_server_addr = Some(target.local_addr().unwrap());
+            let (notary_addr, notary_task) = serve(state).await;
+            let target_task = tokio::spawn(async move {
+                let (socket, _) = target.accept().await.unwrap();
+                tlsn_server_fixture::bind(socket.compat()).await.unwrap();
+            });
+
+            let (browser_io, pump) = browser(notary_addr, Tier::Internal).await;
+            let size = RECEIVED - HEADERS;
+            let request =
+                HttpRequest::get(format!("https://{SERVER_DOMAIN}/bytes?size={size}"))
+                    .header("Host", SERVER_DOMAIN)
+                    .header("Connection", "close")
+                    .header("X-Filler", "z".repeat(SENT - HEADERS));
+            let session = async {
+                let mut prover = SdkProver::new(prover_config).unwrap();
+                prover.setup(browser_io.compat()).await.unwrap();
+                let response = prover.send_request_proxy(request).await.unwrap();
+                assert_eq!(response.status, 200);
+                let (attestation, _) = prover.attested().await;
+                attestation
+            };
+            let attestation = timeout(Duration::from_secs(30), session).await.unwrap();
+            let seen = pump.await.unwrap();
+            let sent = seen.binary.last().unwrap().len();
+            println!(
+                "attested data {} bytes, sent as {sent}, bound {CLIENT_BACKLOG_BYTES}",
+                attestation.attested_data.len()
+            );
+            assert!(attestation.attested_data.len() > size);
+            assert!(2 * sent < CLIENT_BACKLOG_BYTES, "{sent} bytes");
+
+            target_task.await.unwrap();
+            notary_task.abort();
+            drop(session_slot);
         }
 
         /// A target that refuses the connection ends the session the way the
