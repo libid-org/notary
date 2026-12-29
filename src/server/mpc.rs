@@ -162,7 +162,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{
+            AtomicBool,
+            Ordering,
+        },
+        time::Duration,
+    };
 
     use tlsn::{
         config::verifier::VerifierConfig,
@@ -213,6 +219,20 @@ mod tests {
     };
 
     impl NotaryState {
+        /// A [`Self::fixture_mpc_session`] that waits for its slot first and
+        /// sets `started` once it has one.
+        async fn queued_mpc_session(
+            &self,
+            notary_io: DuplexStream,
+            started: &AtomicBool,
+        ) -> Result<()> {
+            self.with_mpc_slot(async {
+                started.store(true, Ordering::SeqCst);
+                self.fixture_mpc_session(notary_io).await
+            })
+            .await
+        }
+
         /// The notary's half of an MPC-TLS session against the test fixture:
         /// what `libid_tlsn::verifier` does, with the fixture's CA trusted,
         /// ending in the real attestation path.
@@ -447,14 +467,7 @@ mod tests {
             let b_state = state.clone();
             let b_task = tokio::spawn({
                 let b_started = Arc::clone(&b_started);
-                async move {
-                    b_state
-                        .with_mpc_slot(async {
-                            b_started.store(true, Ordering::SeqCst);
-                            b_state.fixture_mpc_session(notary_io).await
-                        })
-                        .await
-                }
+                async move { b_state.queued_mpc_session(notary_io, &b_started).await }
             });
 
             let mut prover = SdkProver::new(
@@ -515,7 +528,7 @@ mod tests {
 
         /// A queued prover is still under the connection deadline: it fails
         /// with the deadline error, not later. Paused time, as in
-        /// `silent_connection_hits_the_deadline`.
+        /// `silent_connection_hits_the_setup_deadline_and_takes_no_slot`.
         #[tokio::test(start_paused = true)]
         async fn queued_prover_hits_the_deadline_while_waiting() {
             let mut state = NotaryState::for_tests(test_signer().await);

@@ -96,8 +96,6 @@ ipnet = "2"
 url = "2"
 
 [dev-dependencies]
-# Boxes the test doubles' store calls; production dispatches statically.
-async-trait = "0.1"
 # Test-only HTTP client: it GETs the notary's own /info over plain HTTP on
 # loopback, so it needs no TLS backend. Leaving rustls on would pull
 # rustls-platform-verifier and its Android JNI tree into the lockfile for

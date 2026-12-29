@@ -68,7 +68,10 @@ use libid_signer::{
 };
 use tlsn::webpki::CertificateDer;
 use tokio::{
-    net::TcpListener,
+    net::{
+        TcpListener,
+        TcpStream,
+    },
     sync::{
         watch,
         Semaphore,
@@ -456,7 +459,7 @@ pub async fn run_with(
                                     drop(in_flight);
                                 });
                             }
-                            Err(error) if is_peer_error(&error) => {}
+                            Err(error) if error.is_the_peers() => {}
                             Err(error) => {
                                 tracing::error!(%error, "TCP accept failed");
                                 tokio::time::sleep(ACCEPT_RETRY).await;
@@ -477,12 +480,12 @@ pub async fn run_with(
     }
 
     if let Some(listener) = ws_listener {
-        spawn_http_server(
-            listener,
-            router(state.clone(), config.internal_proxy_route),
-            phase_rx.clone(),
-            state.setup_deadline,
-        );
+        let server = HttpServer {
+            app: router(state.clone(), config.internal_proxy_route),
+            phase: phase_rx.clone(),
+            header_deadline: state.setup_deadline,
+        };
+        tokio::spawn(server.serve(listener));
     }
 
     // Expired leases and dead windows go on their own; the sweep only keeps
@@ -510,7 +513,9 @@ pub async fn run_with(
         draining: Arc::clone(&state.draining),
         in_flight: state.in_flight.clone(),
         // A token lives from admission to the handler's return: the setup
-        // deadline bounds the first stretch, the connection deadline the second.
+        // deadline bounds the first stretch, the connection deadline the
+        // second. Where no session begins, the few seconds of its close frame
+        // stand in place of the second.
         drain_deadline: state.setup_deadline + state.connection_deadline,
     })
 }
@@ -520,105 +525,108 @@ pub async fn run_with(
 /// again.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
-/// Serve `app` on `listener` until the phase reaches `Stopped`. Draining
-/// keeps the listener open on purpose: the health check has to be reachable
-/// to say 503.
+/// The HTTP listener's side of the server: what every connection on it shares.
 ///
 /// HTTP/1.1 only: the balancer speaks nothing else to a target and the
 /// WebSocket upgrade is HTTP/1.1. A connection that has not sent its
 /// request headers within `header_deadline` is closed; until it has, it
 /// holds no token, no slot and no client, so this is its only bound.
-fn spawn_http_server(
-    listener: TcpListener,
+#[derive(Clone)]
+struct HttpServer {
     app: Router,
-    mut phase: watch::Receiver<Phase>,
+    phase: watch::Receiver<Phase>,
     header_deadline: Duration,
-) {
-    tokio::spawn(async move {
+}
+
+impl HttpServer {
+    /// Serve on `listener` until the phase reaches `Stopped`. Draining
+    /// keeps the listener open on purpose: the health check has to be reachable
+    /// to say 503.
+    async fn serve(self, listener: TcpListener) {
         // Connect info so a session's log lines can name the peer.
-        let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+        let mut make_service = self
+            .app
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
         let connections = TaskTracker::new();
+        let mut stopped = self.clone();
         loop {
             let (stream, peer) = tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok(accepted) => accepted,
-                    Err(error) if is_peer_error(&error) => continue,
+                    Err(error) if error.is_the_peers() => continue,
                     Err(error) => {
                         tracing::error!(%error, "HTTP accept failed");
                         tokio::time::sleep(ACCEPT_RETRY).await;
                         continue;
                     }
                 },
-                changed = phase.changed() => {
-                    if changed.is_err() || *phase.borrow_and_update() == Phase::Stopped {
-                        break;
-                    }
-                    continue;
-                }
+                () = stopped.stopped() => break,
             };
             let service = make_service
                 .call(peer)
                 .await
                 .unwrap_or_else(|never| match never {});
-            connections.spawn(serve_connection(
-                stream,
-                peer,
-                service,
-                phase.clone(),
-                header_deadline,
-            ));
+            connections.spawn(self.clone().connection(stream, peer, service));
         }
         drop(listener);
         connections.close();
         connections.wait().await;
-    });
-}
+    }
 
-/// One HTTP/1.1 connection, served until the peer is done with it or the
-/// phase reaches `Stopped`, when it is told to finish the request in
-/// progress and close. A WebSocket upgrade hands the stream to its session
-/// and ends the connection here.
-async fn serve_connection(
-    stream: tokio::net::TcpStream,
-    peer: SocketAddr,
-    service: AddExtension<Router, ConnectInfo<SocketAddr>>,
-    mut phase: watch::Receiver<Phase>,
-    header_deadline: Duration,
-) {
-    let mut connection = pin!(http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(header_deadline)
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
-        .with_upgrades());
-    let served = loop {
-        tokio::select! {
-            served = connection.as_mut() => break served,
-            changed = phase.changed() => {
-                if changed.is_err() || *phase.borrow_and_update() == Phase::Stopped {
-                    connection.as_mut().graceful_shutdown();
-                    break connection.await;
-                }
+    /// One HTTP/1.1 connection, served until the peer is done with it or the
+    /// phase reaches `Stopped`, when it is told to finish the request in
+    /// progress and close. A WebSocket upgrade hands the stream to its session
+    /// and ends the connection here.
+    async fn connection(
+        mut self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        service: AddExtension<Router, ConnectInfo<SocketAddr>>,
+    ) {
+        let mut connection = pin!(http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(self.header_deadline)
+            .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
+            .with_upgrades());
+        let served = tokio::select! {
+            served = connection.as_mut() => served,
+            () = self.stopped() => {
+                connection.as_mut().graceful_shutdown();
+                connection.await
             }
+        };
+        if let Err(error) = served {
+            tracing::debug!(%peer, %error, "HTTP connection ended");
         }
-    };
-    if let Err(error) = served {
-        tracing::debug!(%peer, %error, "HTTP connection ended");
+    }
+
+    /// Returns once the phase is `Stopped`, or once nobody can set it any more.
+    async fn stopped(&mut self) {
+        // The error says that the sender is gone.
+        drop(self.phase.wait_for(|phase| *phase == Phase::Stopped).await);
     }
 }
 
-/// Whether an accept failed because of the peer, which hung up before it
-/// was accepted, rather than the host. A peer's failure is nothing to
-/// wait out.
-fn is_peer_error(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{
-        ConnectionAborted,
-        ConnectionRefused,
-        ConnectionReset,
-    };
-    matches!(
-        error.kind(),
-        ConnectionRefused | ConnectionAborted | ConnectionReset
-    )
+/// Whose failure an accept that failed is.
+trait AcceptError {
+    /// Whether it is the peer's, which hung up before it was accepted, rather
+    /// than the host's. A peer's failure is nothing to wait out.
+    fn is_the_peers(&self) -> bool;
+}
+
+impl AcceptError for std::io::Error {
+    fn is_the_peers(&self) -> bool {
+        use std::io::ErrorKind::{
+            ConnectionAborted,
+            ConnectionRefused,
+            ConnectionReset,
+        };
+        matches!(
+            self.kind(),
+            ConnectionRefused | ConnectionAborted | ConnectionReset
+        )
+    }
 }
 
 #[cfg(test)]

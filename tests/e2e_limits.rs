@@ -50,6 +50,10 @@ use std::{
 use tungstenite::protocol::frame::coding::CloseCode;
 
 use futures_util::{
+    stream::{
+        SplitSink,
+        SplitStream,
+    },
     SinkExt,
     StreamExt,
 };
@@ -84,13 +88,19 @@ use tokio::{
         duplex,
         AsyncReadExt,
         AsyncWriteExt,
+        DuplexStream,
+        ReadHalf,
+        WriteHalf,
     },
     net::{
         TcpListener,
         TcpStream,
     },
     sync,
-    task::JoinHandle,
+    task::{
+        AbortHandle,
+        JoinHandle,
+    },
     time::{
         sleep,
         timeout,
@@ -553,6 +563,56 @@ impl Outcome {
     }
 }
 
+/// Browser -> notary, every byte counted in `wire`.
+struct ToNotary {
+    pipe: ReadHalf<DuplexStream>,
+    socket: SplitSink<Socket, Message>,
+    wire: Arc<AtomicU64>,
+}
+
+impl ToNotary {
+    async fn pump(mut self) {
+        let mut buf = vec![0u8; RELAY_READ_BYTES];
+        while let Ok(n @ 1..) = self.pipe.read(&mut buf).await {
+            self.wire.fetch_add(n as u64, Ordering::Relaxed);
+            let message = Message::Binary(buf[..n].to_vec().into());
+            if self.socket.send(message).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Notary -> browser, every byte counted in `wire`.
+struct FromNotary {
+    socket: SplitStream<Socket>,
+    pipe: WriteHalf<DuplexStream>,
+    wire: Arc<AtomicU64>,
+}
+
+impl FromNotary {
+    /// Runs until the notary closes the socket, and answers its close frame.
+    async fn pump(mut self) -> Option<(u16, String)> {
+        while let Some(Ok(message)) = self.socket.next().await {
+            match message {
+                Message::Binary(data) => {
+                    self.wire.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    if self.pipe.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Close(frame) => {
+                    let _ = self.pipe.shutdown().await;
+                    return frame
+                        .map(|frame| (u16::from(frame.code), frame.reason.to_string()));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 /// The real prover's ProxyMode flow on an upgraded socket: setup, one GET
 /// to the fixture, reveal everything, finish, and read the attestation
 /// frame off the reclaimed channel. The socket is pumped to and from a
@@ -570,53 +630,25 @@ async fn session_of(socket: Socket, response_bytes: usize) -> Outcome {
         .root_certs(vec![CA_CERT_DER.to_vec()])
         .build()
         .unwrap();
-    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (ws_tx, ws_rx) = socket.split();
     let (browser_io, pump_io) = duplex(RELAY_PIPE_BYTES);
+    let (pipe_reader, pipe_writer) = io::split(pump_io);
     let wire = Arc::new(AtomicU64::new(0));
-    let pump_wire = Arc::clone(&wire);
+    let to_notary = ToNotary {
+        pipe: pipe_reader,
+        socket: ws_tx,
+        wire: Arc::clone(&wire),
+    };
+    let from_notary = FromNotary {
+        socket: ws_rx,
+        pipe: pipe_writer,
+        wire: Arc::clone(&wire),
+    };
     let pump = tokio::spawn(async move {
-        let (mut pipe_reader, mut pipe_writer) = io::split(pump_io);
-        // Browser -> notary, its own task so its end does not stop the
-        // read of the attestation and close that follow.
-        let out_wire = Arc::clone(&pump_wire);
-        let outbound = tokio::spawn(async move {
-            let mut buf = vec![0u8; RELAY_READ_BYTES];
-            loop {
-                match pipe_reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        out_wire.fetch_add(n as u64, Ordering::Relaxed);
-                        if ws_tx
-                            .send(Message::Binary(buf[..n].to_vec().into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        // Notary -> browser, until the notary closes the socket.
-        let mut close = None;
-        while let Some(message) = ws_rx.next().await {
-            match message {
-                Ok(Message::Binary(data)) => {
-                    pump_wire.fetch_add(data.len() as u64, Ordering::Relaxed);
-                    if pipe_writer.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Close(frame)) => {
-                    close = frame
-                        .map(|frame| (u16::from(frame.code), frame.reason.to_string()));
-                    let _ = pipe_writer.shutdown().await;
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
+        // Its own task, so its end does not stop the read of the attestation
+        // and close that follow.
+        let outbound = tokio::spawn(to_notary.pump());
+        let close = from_notary.pump().await;
         outbound.abort();
         close
     });
@@ -808,7 +840,7 @@ where
 /// aborted by [`Forwarder::stop`], which breaks the connections through it.
 struct Forwarder {
     port: u16,
-    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    tasks: Arc<Mutex<Vec<AbortHandle>>>,
 }
 
 impl Forwarder {
@@ -824,14 +856,13 @@ impl Forwarder {
             while let Ok((mut down, _)) = listener.accept().await {
                 let upstream = upstream.clone();
                 let task = tokio::spawn(async move {
-                    if let Ok(mut up) = TcpStream::connect(upstream).await {
-                        let _ = copy_bidirectional(&mut down, &mut up).await;
-                    }
+                    let mut up = TcpStream::connect(upstream).await?;
+                    copy_bidirectional(&mut down, &mut up).await
                 });
-                connections.lock().unwrap().push(task);
+                connections.lock().unwrap().push(task.abort_handle());
             }
         });
-        tasks.lock().unwrap().push(accept);
+        tasks.lock().unwrap().push(accept.abort_handle());
         Self { port, tasks }
     }
 
