@@ -512,6 +512,19 @@ async fn admitted(url: &str, headers: Headers<'_>) -> Socket {
     socket
 }
 
+/// A held session once the notary has room for it again: tried until one is not
+/// closed within 200 ms.
+async fn readmitted(url: &str, headers: Headers<'_>) -> Socket {
+    poll(Duration::from_secs(10), "readmitted", || async {
+        let mut socket = held_session(url, headers).await.expect("upgrade");
+        socket
+            .holds(Duration::from_millis(200))
+            .await
+            .then_some(socket)
+    })
+    .await
+}
+
 /// A provider's keys, as the MPC-TLS session reads them.
 #[derive(Deserialize)]
 struct Jwks {
@@ -898,17 +911,7 @@ async fn the_concurrency_cap_holds_across_two_replicas() {
     assert!(reason.contains("this client"), "{reason}");
 
     drop(first);
-    let url = b.public();
-    let client = client.as_str();
-    let reopened: Socket = poll(Duration::from_secs(10), "B admits", || async {
-        let mut socket = held_session(&url, &xff(client)).await.expect("upgrade");
-        socket
-            .holds(Duration::from_millis(200))
-            .await
-            .then_some(socket)
-    })
-    .await;
-    drop(reopened);
+    drop(readmitted(&b.public(), &xff(&client)).await);
     drop(second);
 }
 
@@ -1348,17 +1351,7 @@ async fn limits_recover_when_a_replica_dies_holding_leases() {
         .expect("the upgrade itself is not refused");
     assert_eq!(third.close_reason().await.0, u16::from(CloseCode::Again));
 
-    let url = b.public();
-    let client = client.as_str();
-    let reopened: Socket = poll(Duration::from_secs(10), "B admits", || async {
-        let mut socket = held_session(&url, &xff(client)).await.expect("upgrade");
-        socket
-            .holds(Duration::from_millis(200))
-            .await
-            .then_some(socket)
-    })
-    .await;
-    drop(reopened);
+    drop(readmitted(&b.public(), &xff(&client)).await);
     drop(two);
     drop(one);
 }

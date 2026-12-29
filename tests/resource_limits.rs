@@ -7,6 +7,7 @@
 mod common;
 
 use common::{
+    RefusedUpgrade as _,
     Session as _,
     Socket,
 };
@@ -507,17 +508,7 @@ async fn the_upgrades_window_refuses_the_next_upgrade_with_429() {
     let refused = session_from(&url, "203.0.113.7")
         .await
         .expect_err("a third upgrade in the window must be refused");
-    let tungstenite::Error::Http(response) = refused else {
-        panic!("expected an HTTP refusal, got: {refused}");
-    };
-    assert_eq!(response.status(), 429);
-    assert_eq!(
-        response
-            .headers()
-            .get("retry-after")
-            .map(|v| v.to_str().unwrap()),
-        Some("60")
-    );
+    assert_eq!(refused.status_and_retry(), (429, Some("60".into())));
 
     let other = session_from(&url, "198.51.100.4")
         .await

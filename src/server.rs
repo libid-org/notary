@@ -301,13 +301,8 @@ pub struct Upstream {
 }
 
 /// Start the notary server: the MPC-TLS listener and the HTTP/WebSocket
-/// server, each only if configured.
-pub async fn run(config: NotaryServerConfig) -> Result<NotaryServerHandle> {
-    run_with(config, None).await
-}
-
-/// [`run`], with every ProxyMode session dialling `upstream` instead of the
-/// server it authenticates.
+/// server, each only if configured. With an `upstream`, every ProxyMode session
+/// dials it instead of the server it authenticates.
 pub async fn run_with(
     config: NotaryServerConfig,
     upstream: Option<Upstream>,
@@ -632,6 +627,18 @@ mod tests {
         ManagedSigner,
         SignerSource,
     };
+    use libid_transcript::{
+        read_msg,
+        AttestationWire,
+    };
+    use tlsn_sdk_core::{
+        HttpRequest,
+        Reveal,
+        SdkProver,
+    };
+    use tlsn_server_fixture_certs::SERVER_DOMAIN;
+    use tokio::io::AsyncRead;
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
 
     /// Each session test drives a real MPC-TLS or ProxyMode setup, which is
     /// CPU-heavy in a debug build. Run at once on a 4-vCPU CI runner they
@@ -649,5 +656,37 @@ mod tests {
             .build_managed(None)
             .await
             .unwrap()
+    }
+
+    /// The request that a session sends to the fixture server.
+    pub(super) fn fixture_request() -> HttpRequest {
+        HttpRequest::get(format!("https://{SERVER_DOMAIN}/bytes?size=16"))
+            .header("Host", SERVER_DOMAIN)
+            .header("Connection", "close")
+    }
+
+    /// The end of a session, as the browser takes it.
+    pub(super) trait Attested {
+        /// Reveals the whole transcript and the server's name, and answers the
+        /// attestation, with the socket it came on.
+        async fn attested(&mut self) -> (AttestationWire, impl AsyncRead + Unpin);
+    }
+
+    impl Attested for SdkProver {
+        async fn attested(&mut self) -> (AttestationWire, impl AsyncRead + Unpin) {
+            let transcript = self.transcript().unwrap();
+            self.reveal(
+                Reveal::new()
+                    .sent(0..transcript.sent.len())
+                    .recv(0..transcript.recv.len())
+                    .server_identity(true),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut io = self.finish().await.unwrap().compat();
+            let attestation = read_msg(&mut io).await.unwrap();
+            (attestation, io)
+        }
     }
 }

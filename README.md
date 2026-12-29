@@ -226,8 +226,8 @@ with a wasm32 backend; the script names what is missing).
 
 ## Library use
 
-The crate also builds as a library: `notary::run` starts the server from a
-`NotaryServerConfig`, and `NotaryServerHandle::local_addr` reports the bound
+The crate also builds as a library: `notary::server::run_with` starts the server
+from a `NotaryServerConfig`, and `NotaryServerHandle::local_addr` reports the bound
 port. It carries no prover-side code; provers build on
 [libID-rs](https://github.com/libid-org/libID-rs), which also provides the
 shared primitives (digests, wire protocol, transcript math, signers).

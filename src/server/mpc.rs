@@ -162,77 +162,61 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        limits::RELAY_PIPE_BYTES,
-        server::tests::ONE_SESSION_AT_A_TIME,
+    use std::time::Duration;
+
+    use tlsn::{
+        config::verifier::VerifierConfig,
+        verifier::{
+            VerifierCommitStart,
+            VerifierOutput,
+        },
+        webpki::{
+            CertificateDer,
+            RootCertStore,
+        },
+        Session,
+    };
+    use tlsn_sdk_core::{
+        ProverConfig,
+        SdkProver,
+    };
+    use tlsn_server_fixture_certs::{
+        CA_CERT_DER,
+        SERVER_DOMAIN,
     };
     use tokio::{
-        io::duplex,
+        io::{
+            duplex,
+            AsyncReadExt,
+            DuplexStream,
+        },
         time,
         time::{
             sleep,
             timeout,
         },
     };
+    use tokio_util::compat::TokioAsyncReadCompatExt;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mpc_protocol_returns_attestation_on_the_recovered_socket() {
-        use std::time::Duration;
+    use super::{
+        NotaryState,
+        Result,
+    };
+    use crate::{
+        limits::RELAY_PIPE_BYTES,
+        server::tests::{
+            fixture_request,
+            test_signer,
+            Attested as _,
+            ONE_SESSION_AT_A_TIME,
+        },
+    };
 
-        use libid_signer::SignerSource;
-        use libid_transcript::read_msg;
-        use tlsn::{
-            config::verifier::VerifierConfig,
-            verifier::{
-                VerifierCommitStart,
-                VerifierOutput,
-            },
-            webpki::{
-                CertificateDer,
-                RootCertStore,
-            },
-            Session,
-        };
-        use tlsn_sdk_core::{
-            HttpRequest,
-            ProverConfig,
-            Reveal,
-            SdkProver,
-        };
-        use tlsn_server_fixture_certs::{
-            CA_CERT_DER,
-            SERVER_DOMAIN,
-        };
-        use tokio::io::AsyncReadExt;
-        use tokio_util::compat::{
-            FuturesAsyncReadCompatExt,
-            TokioAsyncReadCompatExt,
-        };
-
-        use super::NotaryState;
-        use libid_transcript::AttestationWire;
-
-        const TEST_KEY: &str =
-            "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-
-        let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
-        let signer = SignerSource::from_spec(TEST_KEY)
-            .unwrap()
-            .build_managed(None)
-            .await
-            .unwrap();
-        let expected_pubkey = signer.compressed_public_key().to_vec();
-        let state = NotaryState::for_tests(signer);
-
-        let (prover_io, notary_io) = duplex(2 << 23);
-        let (target_io, fixture_io) = duplex(RELAY_PIPE_BYTES);
-        let fixture_task = tokio::spawn(async move {
-            tlsn_server_fixture::bind(fixture_io.compat())
-                .await
-                .unwrap();
-        });
-
-        let notary_task = tokio::spawn(async move {
+    impl NotaryState {
+        /// The notary's half of an MPC-TLS session against the test fixture:
+        /// what `libid_tlsn::verifier` does, with the fixture's CA trusted,
+        /// ending in the real attestation path.
+        async fn fixture_mpc_session(&self, notary_io: DuplexStream) -> Result<()> {
             let session = Session::new(notary_io.compat());
             let (driver, mut handle) = session.split();
             let driver_task = tokio::spawn(driver);
@@ -246,8 +230,8 @@ mod tests {
                         .unwrap(),
                 )
                 .unwrap();
-            let verifier = verifier.commit().await.unwrap();
-            let VerifierCommitStart::Mpc(verifier) = verifier else {
+            let VerifierCommitStart::Mpc(verifier) = verifier.commit().await.unwrap()
+            else {
                 panic!("expected MPC mode");
             };
             let verifier = verifier.accept().await.unwrap().run().await.unwrap();
@@ -256,7 +240,6 @@ mod tests {
                 verifier.verify().await.unwrap().accept().await.unwrap();
             verifier.close().await.unwrap();
             handle.close();
-
             let VerifierOutput {
                 server_name,
                 transcript,
@@ -264,16 +247,34 @@ mod tests {
                 ..
             } = output;
             let recovered_io = driver_task.await.unwrap().unwrap().into_inner();
-            state
-                .handle_verified_session(libid_tlsn::VerifierResult {
-                    partial_transcript: transcript.unwrap(),
-                    server_name: server_name.unwrap(),
-                    tls_transcript,
-                    transcript_commitments,
-                    recovered_io,
-                })
+            self.handle_verified_session(libid_tlsn::VerifierResult {
+                partial_transcript: transcript.unwrap(),
+                server_name: server_name.unwrap(),
+                tls_transcript,
+                transcript_commitments,
+                recovered_io,
+            })
+            .await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mpc_protocol_returns_attestation_on_the_recovered_socket() {
+        let session_slot = ONE_SESSION_AT_A_TIME.lock().await;
+        let signer = test_signer().await;
+        let expected_pubkey = signer.compressed_public_key().to_vec();
+        let state = NotaryState::for_tests(signer);
+
+        let (prover_io, notary_io) = duplex(2 << 23);
+        let (target_io, fixture_io) = duplex(RELAY_PIPE_BYTES);
+        let fixture_task = tokio::spawn(async move {
+            tlsn_server_fixture::bind(fixture_io.compat())
                 .await
                 .unwrap();
+        });
+
+        let notary_task = tokio::spawn(async move {
+            state.fixture_mpc_session(notary_io).await.unwrap();
         });
 
         let protocol = async {
@@ -286,30 +287,12 @@ mod tests {
             .unwrap();
             prover.setup(prover_io.compat()).await.unwrap();
             let response = prover
-                .send_request_mpc(
-                    target_io.compat(),
-                    HttpRequest::get(format!("https://{SERVER_DOMAIN}/bytes?size=16"))
-                        .header("Host", SERVER_DOMAIN)
-                        .header("Connection", "close"),
-                )
+                .send_request_mpc(target_io.compat(), fixture_request())
                 .await
                 .unwrap();
             assert_eq!(response.status, 200);
 
-            let transcript = prover.transcript().unwrap();
-            prover
-                .reveal(
-                    Reveal::new()
-                        .sent(0..transcript.sent.len())
-                        .recv(0..transcript.recv.len())
-                        .server_identity(true),
-                    None,
-                )
-                .await
-                .unwrap();
-
-            let mut io = prover.finish().await.unwrap().compat();
-            let attestation: AttestationWire = read_msg(&mut io).await.unwrap();
+            let (attestation, mut io) = prover.attested().await;
             assert_eq!(
                 &attestation.attested_data[..32],
                 &libid_crypto::keccak256(SERVER_DOMAIN.as_bytes())
@@ -338,20 +321,7 @@ mod tests {
     /// moment everything is blocked, so the test finishes in milliseconds.
     #[tokio::test(start_paused = true)]
     async fn silent_connection_hits_the_setup_deadline_and_takes_no_slot() {
-        use std::time::Duration;
-
-        use libid_signer::SignerSource;
-
-        use super::NotaryState;
-
-        // anvil #0 — public test key.
-        let key_hex = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-        let signer = SignerSource::from_spec(key_hex)
-            .unwrap()
-            .build_managed(None)
-            .await
-            .unwrap();
-        let state = NotaryState::for_tests(signer);
+        let state = NotaryState::for_tests(test_signer().await);
         let slots = state.mpc_sessions.available_permits();
 
         // The client half stays open and never writes a byte.
@@ -405,26 +375,8 @@ mod tests {
             time::Duration,
         };
 
-        use libid_transcript::{
-            read_msg,
-            AttestationWire,
-        };
-        use tlsn::{
-            config::verifier::VerifierConfig,
-            verifier::{
-                VerifierCommitStart,
-                VerifierOutput,
-            },
-            webpki::{
-                CertificateDer,
-                RootCertStore,
-            },
-            Session,
-        };
         use tlsn_sdk_core::{
-            HttpRequest,
             ProverConfig,
-            Reveal,
             SdkProver,
         };
         use tlsn_server_fixture_certs::{
@@ -435,7 +387,6 @@ mod tests {
             io::{
                 duplex,
                 AsyncWriteExt,
-                DuplexStream,
             },
             sync::Semaphore,
             time,
@@ -444,68 +395,18 @@ mod tests {
                 timeout,
             },
         };
-        use tokio_util::compat::{
-            FuturesAsyncReadCompatExt,
-            TokioAsyncReadCompatExt,
-        };
+        use tokio_util::compat::TokioAsyncReadCompatExt;
 
-        use super::super::{
-            NotaryState,
-            Result,
-        };
+        use super::super::NotaryState;
         use crate::{
             limits::RELAY_PIPE_BYTES,
             server::tests::{
+                fixture_request,
                 test_signer,
+                Attested as _,
                 ONE_SESSION_AT_A_TIME,
             },
         };
-
-        impl NotaryState {
-            /// The notary's half of an MPC-TLS session against the test fixture:
-            /// what `libid_tlsn::verifier` does, with the fixture's CA trusted,
-            /// ending in the real attestation path.
-            async fn fixture_mpc_session(&self, notary_io: DuplexStream) -> Result<()> {
-                let session = Session::new(notary_io.compat());
-                let (driver, mut handle) = session.split();
-                let driver_task = tokio::spawn(driver);
-                let verifier = handle
-                    .new_verifier(
-                        VerifierConfig::builder()
-                            .root_store(RootCertStore {
-                                roots: vec![CertificateDer(CA_CERT_DER.to_vec())],
-                            })
-                            .build()
-                            .unwrap(),
-                    )
-                    .unwrap();
-                let VerifierCommitStart::Mpc(verifier) = verifier.commit().await.unwrap()
-                else {
-                    panic!("expected MPC mode");
-                };
-                let verifier = verifier.accept().await.unwrap().run().await.unwrap();
-                let tls_transcript = verifier.tls_transcript().clone();
-                let (output, verifier) =
-                    verifier.verify().await.unwrap().accept().await.unwrap();
-                verifier.close().await.unwrap();
-                handle.close();
-                let VerifierOutput {
-                    server_name,
-                    transcript,
-                    transcript_commitments,
-                    ..
-                } = output;
-                let recovered_io = driver_task.await.unwrap().unwrap().into_inner();
-                self.handle_verified_session(libid_tlsn::VerifierResult {
-                    partial_transcript: transcript.unwrap(),
-                    server_name: server_name.unwrap(),
-                    tls_transcript,
-                    transcript_commitments,
-                    recovered_io,
-                })
-                .await
-            }
-        }
 
         /// With one MPC-TLS slot taken, a second prover is not refused: it
         /// waits, and once the slot frees it runs a whole session and gets
@@ -592,30 +493,11 @@ mod tests {
 
             let protocol = async {
                 let response = prover
-                    .send_request_mpc(
-                        target_io.compat(),
-                        HttpRequest::get(format!(
-                            "https://{SERVER_DOMAIN}/bytes?size=16"
-                        ))
-                        .header("Host", SERVER_DOMAIN)
-                        .header("Connection", "close"),
-                    )
+                    .send_request_mpc(target_io.compat(), fixture_request())
                     .await
                     .unwrap();
                 assert_eq!(response.status, 200);
-                let transcript = prover.transcript().unwrap();
-                prover
-                    .reveal(
-                        Reveal::new()
-                            .sent(0..transcript.sent.len())
-                            .recv(0..transcript.recv.len())
-                            .server_identity(true),
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                let mut io = prover.finish().await.unwrap().compat();
-                let attestation: AttestationWire = read_msg(&mut io).await.unwrap();
+                let (attestation, _) = prover.attested().await;
                 let recovered = libid_crypto::recover_eth_claim(
                     &attestation.notary_signature,
                     &libid_crypto::keccak256(&attestation.attested_data),

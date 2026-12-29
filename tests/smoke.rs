@@ -56,7 +56,9 @@ async fn info_works() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ws_port_zero_disables_http_server() {
-    let handle = server::run(test_config(0)).await.expect("server starts");
+    let handle = server::run_with(test_config(0), None)
+        .await
+        .expect("server starts");
     assert!(handle.ws_local_addr().is_none());
     handle.shutdown();
 }
