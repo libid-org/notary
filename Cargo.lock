@@ -3617,9 +3617,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libid-crypto"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1abc590c8b067e26290cf889a80683086a8b0091894288fd501836be40e2e059"
+checksum = "55833133db4bd922c21680c6a507979dcd72aa81b4282e95242f3253527ca7c1"
 dependencies = [
  "hex",
  "k256",
@@ -3630,9 +3630,9 @@ dependencies = [
 
 [[package]]
 name = "libid-limits"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2a5fe72d25aa0f68663acd87e7a501102d3b6f8770066a5dab15d313a12629b"
+checksum = "736164fb9beea646b72616b6775a49db311118b9f427af7fcad578d4784106d8"
 dependencies = [
  "bytesize",
  "forwarded-header-value",
@@ -3649,9 +3649,9 @@ checksum = "5f714719f6dfceaee491304487cbeb92c4b95c7a03fdd3135fe4872c5b2e770f"
 
 [[package]]
 name = "libid-signer"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7792d4db65163982baeefe327983bb3b7934d954af726a2b1bc23bb6dc453f3b"
+checksum = "96b940bae195540bf82cac36cb363e7d0dbac5d6f5d148982ac03c5b7c9f1f75"
 dependencies = [
  "alloy",
  "aws-config",
@@ -3662,8 +3662,8 @@ dependencies = [
 
 [[package]]
 name = "libid-tlsn"
-version = "0.11.1"
-source = "git+https://github.com/libid-org/libID-rs?tag=v0.11.1#310678043e0ad39b9bb62e808f30633cce01ce64"
+version = "0.12.0"
+source = "git+https://github.com/libid-org/libID-rs?tag=v0.12.0#26d9a9f04fdc7636e525e73291180cedeacce95c"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -3679,9 +3679,9 @@ dependencies = [
 
 [[package]]
 name = "libid-transcript"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b91a1d1b49cd8b14ec1172d007752332e2a50e11975305d174ae9a4c0b2e96ee"
+checksum = "2037b597d7cf9d5b204f587d6ba168741449ae8209d31d54e360a83fb30fcf15"
 dependencies = [
  "bincode 2.0.1",
  "httparse",
