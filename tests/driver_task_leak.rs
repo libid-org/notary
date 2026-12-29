@@ -11,12 +11,23 @@
 //! - Detached driver: every `?` early return dropped the driver `JoinHandle`,
 //!   which detaches the task instead of cancelling it.
 
+mod common;
+
 use std::time::Duration;
 
 use clap::Parser;
+use futures_util::SinkExt;
 use notary::{
     server,
     NotaryServerConfig,
+};
+use tokio::{
+    runtime::Handle,
+    time::sleep,
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::Message,
 };
 
 /// anvil #0 — public test key.
@@ -90,4 +101,62 @@ fn probe_connections_leave_no_live_tasks() {
         alive, 0,
         "{alive} task(s) leaked after {CYCLES} aborted connections"
     );
+}
+
+/// How many pings the test sends.
+const PINGS: usize = 100_000;
+/// The payload of each.
+const PING_BYTES: usize = 125;
+/// `--connection-deadline-secs` of the notary under test.
+const DEADLINE: Duration = Duration::from_secs(4);
+
+/// The tasks of a session end at the connection deadline at the latest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_tasks_end_with_it() {
+    let (handle, _) = common::start_server(|ws_port| {
+        NotaryServerConfig::parse_from([
+            "notary",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--ws-port",
+            &ws_port.to_string(),
+            "--internal-proxy-route",
+            "--connection-deadline-secs",
+            &DEADLINE.as_secs().to_string(),
+            "--setup-deadline-secs",
+            "60",
+            "--signing-key",
+            TEST_KEY,
+        ])
+    })
+    .await;
+    let metrics = Handle::current().metrics();
+    let idle = metrics.num_alive_tasks();
+
+    let addr = handle.ws_local_addr().expect("the public port is on");
+    let url = format!("ws://{addr}/internal/notarize-proxy");
+    let (mut browser, _) = connect_async(url).await.expect("upgrade");
+    for _ in 0..PINGS {
+        let ping = Message::Ping(vec![0; PING_BYTES].into());
+        browser.feed(ping).await.expect("sent");
+    }
+    // No session starts like this.
+    let garbage = Message::Binary(vec![0xff; 64].into());
+    browser.send(garbage).await.expect("sent");
+
+    sleep(DEADLINE / 2).await;
+    assert!(
+        metrics.num_alive_tasks() > idle,
+        "the session is over before its deadline"
+    );
+    sleep(DEADLINE).await;
+    assert_eq!(
+        metrics.num_alive_tasks(),
+        idle,
+        "a session's tasks end with it"
+    );
+    drop(browser);
+    handle.shutdown();
 }
