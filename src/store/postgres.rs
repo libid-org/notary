@@ -203,19 +203,76 @@ impl PostgresStore {
     }
 }
 
-/// Serialise every read-then-write for `client` across all replicas, for
-/// the rest of this transaction. Answers the database's clock, in Unix
-/// seconds, once the lock is held: a read of its own would keep the next
-/// call waiting for one more round trip.
-async fn lock_client(
-    tx: &mut Transaction<'_, Postgres>,
-    client: &str,
-) -> Result<u64, StoreError> {
-    let now = sqlx::query_scalar(LOCK_CLIENT)
-        .bind(client)
-        .fetch_one(&mut **tx)
-        .await?;
-    unix_secs(now)
+/// A transaction that holds one client's lock: every read-then-write for the
+/// client goes through one, so across all replicas they come one at a time.
+struct ClientTx<'t> {
+    tx: Transaction<'t, Postgres>,
+    client: String,
+    /// The database's clock in Unix seconds, read once the lock was held.
+    now: u64,
+}
+
+impl<'t> ClientTx<'t> {
+    /// Takes `client`'s lock for the rest of `tx`. The clock comes with it: a
+    /// read of its own would keep the next call waiting for one more round
+    /// trip.
+    async fn lock(
+        mut tx: Transaction<'t, Postgres>,
+        client: &ClientKey,
+    ) -> Result<Self, StoreError> {
+        let client = client.to_string();
+        let now = sqlx::query_scalar(LOCK_CLIENT)
+            .bind(&client)
+            .fetch_one(&mut *tx)
+            .await?;
+        let now = unix_secs(now)?;
+        Ok(Self { tx, client, now })
+    }
+
+    /// How many of the client's leases are live.
+    async fn live_leases(&mut self) -> Result<i64, StoreError> {
+        Ok(sqlx::query_scalar(COUNT_LIVE_LEASES)
+            .bind(&self.client)
+            .fetch_one(&mut *self.tx)
+            .await?)
+    }
+
+    /// A new lease for the client, which ends by itself after `ttl`.
+    async fn lease(&mut self, ttl: Duration) -> Result<LeaseId, StoreError> {
+        let id = LeaseId::new();
+        sqlx::query(INSERT_LEASE)
+            .bind(id.0)
+            .bind(&self.client)
+            .bind(ttl.as_secs_f64())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(id)
+    }
+
+    /// Counts `units` in every window of `limits` if each has room for them;
+    /// `false`, and nothing counted, otherwise.
+    async fn count(
+        &mut self,
+        dimension: Dimension,
+        units: u64,
+        limits: &WindowLimits,
+    ) -> Result<bool, StoreError> {
+        let windows = limits.at(self.now);
+        for w in &windows {
+            let used = used(&mut *self.tx, &self.client, dimension, w).await?;
+            if !w.fits(used, units) {
+                return Ok(false);
+            }
+        }
+        let units = as_db_units(units)?;
+        add(&mut *self.tx, &self.client, dimension, &windows, units).await?;
+        Ok(true)
+    }
+
+    /// Commits, which lets go of the lock.
+    async fn commit(self) -> Result<(), StoreError> {
+        Ok(self.tx.commit().await?)
+    }
 }
 
 /// The database's clock as [`WindowLimits::at`] takes it.
@@ -290,26 +347,14 @@ impl LimitStore for PostgresStore {
         limit: usize,
         ttl: Duration,
     ) -> Result<Option<LeaseId>, StoreError> {
-        let client = client.to_string();
-        let mut tx = self.begin().await?;
-        lock_client(&mut tx, &client).await?;
-        let live: i64 = sqlx::query_scalar(COUNT_LIVE_LEASES)
-            .bind(&client)
-            .fetch_one(&mut *tx)
-            .await?;
-        if live >= i64::try_from(limit).unwrap_or(i64::MAX) {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        let id = LeaseId::new();
-        sqlx::query(INSERT_LEASE)
-            .bind(id.0)
-            .bind(&client)
-            .bind(ttl.as_secs_f64())
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = ClientTx::lock(self.begin().await?, client).await?;
+        let has_room = tx.live_leases().await? < i64::try_from(limit).unwrap_or(i64::MAX);
+        let lease = match has_room {
+            true => Some(tx.lease(ttl).await?),
+            false => None,
+        };
         tx.commit().await?;
-        Ok(Some(id))
+        Ok(lease)
     }
 
     async fn release(&self, lease: &LeaseId) -> Result<(), StoreError> {
@@ -330,19 +375,10 @@ impl LimitStore for PostgresStore {
         if limits.is_empty() {
             return Ok(true);
         }
-        let client = client.to_string();
-        let mut tx = self.begin().await?;
-        let windows = limits.at(lock_client(&mut tx, &client).await?);
-        for w in &windows {
-            let used = used(&mut *tx, &client, dimension, w).await?;
-            if !w.fits(used, units) {
-                tx.commit().await?;
-                return Ok(false);
-            }
-        }
-        add(&mut *tx, &client, dimension, &windows, as_db_units(units)?).await?;
+        let mut tx = ClientTx::lock(self.begin().await?, client).await?;
+        let has_counted = tx.count(dimension, units, limits).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(has_counted)
     }
 
     async fn would_fit(
@@ -643,7 +679,7 @@ mod tests {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let holder = tokio::spawn(async move {
             let mut conn = PgConnection::connect(&url).await?;
-            // The same key `lock_client` takes, as a session lock.
+            // The same key `ClientTx::lock` takes, as a session lock.
             sqlx::query("SELECT pg_advisory_lock(hashtext($1)::bigint)")
                 .bind(stuck.to_string())
                 .execute(&mut conn)
@@ -683,9 +719,36 @@ mod tests {
         Ok(())
     }
 
+    impl ClientTx<'_> {
+        /// How many calls wait for the lock.
+        async fn waiting(&mut self) -> Result<i64, StoreError> {
+            Ok(sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks AS waiting JOIN pg_locks AS held \
+                 USING (locktype, database, classid, objid, objsubid) \
+                 WHERE held.pid = pg_backend_pid() AND held.granted \
+                 AND locktype = 'advisory' AND NOT waiting.granted",
+            )
+            .fetch_one(&mut *self.tx)
+            .await?)
+        }
+
+        /// Returns once `calls` of them wait.
+        async fn waited_on_by(&mut self, calls: u32) -> Result<(), StoreError> {
+            // Nothing announces a wait for a lock, and it lasts a second at most.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.waiting().await? < i64::from(calls) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(())
+            })
+            .await
+            .expect("the calls wait for the lock at once")
+        }
+    }
+
     /// `client`'s lock, held as another replica's transaction holds it.
     struct Held {
-        tx: Transaction<'static, Postgres>,
+        locked: ClientTx<'static>,
     }
 
     impl Held {
@@ -703,41 +766,23 @@ mod tests {
             )
             .execute(&mut *tx)
             .await?;
-            lock_client(&mut tx, &client.to_string()).await?;
-            Ok(Self { tx })
+            let locked = ClientTx::lock(tx, client).await?;
+            Ok(Self { locked })
         }
 
         /// Lets go once a call waits for the lock and the database's clock
         /// has reached its next second, and answers that second.
         async fn release_in_the_next_second(mut self) -> Result<i64, StoreError> {
-            // Nothing announces a wait for a lock, and it lasts a second at most.
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let waits: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT FROM pg_locks AS waiting JOIN pg_locks AS held \
-                         USING (locktype, database, classid, objid, objsubid) \
-                         WHERE held.pid = pg_backend_pid() AND held.granted \
-                         AND locktype = 'advisory' AND NOT waiting.granted)",
-                    )
-                    .fetch_one(&mut *self.tx)
-                    .await?;
-                    if waits {
-                        return Ok::<_, StoreError>(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("a call waits for the lock")?;
+            self.locked.waited_on_by(1).await?;
             sqlx::query("SELECT pg_sleep(1 - extract(epoch FROM clock_timestamp()) % 1)")
-                .execute(&mut *self.tx)
+                .execute(&mut *self.locked.tx)
                 .await?;
             let second = sqlx::query_scalar(
                 "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
             )
-            .fetch_one(&mut *self.tx)
+            .fetch_one(&mut *self.locked.tx)
             .await?;
-            self.tx.commit().await?;
+            self.locked.commit().await?;
             Ok(second)
         }
     }
@@ -788,7 +833,7 @@ mod tests {
         )
         .bind(LeaseId::new().0)
         .bind(client.to_string())
-        .execute(&mut *held.tx)
+        .execute(&mut *held.locked.tx)
         .await?;
         let waiting = tokio::spawn({
             let store = store.clone();
@@ -869,6 +914,27 @@ mod tests {
         silent: tokio::sync::watch::Sender<bool>,
     }
 
+    /// One connection over a [`Line`].
+    #[derive(Clone)]
+    struct Connection {
+        database: (String, u16),
+        heard: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl Connection {
+        /// Carries `client`'s bytes until the line falls silent, then holds
+        /// both ends open.
+        async fn carry(mut self, mut client: TcpStream) {
+            let mut server = TcpStream::connect(&self.database).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                _ = async { self.heard.wait_for(|silent| *silent).await.map(drop) } => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
     impl Line {
         async fn open(url: &str) -> Self {
             let mut url = url::Url::parse(url).unwrap();
@@ -881,19 +947,11 @@ mod tests {
             url.set_host(Some("127.0.0.1")).unwrap();
             url.set_port(Some(here.port())).unwrap();
             let (silent, heard) = tokio::sync::watch::channel(false);
+            let connection = Connection { database, heard };
             tokio::spawn(async move {
                 loop {
-                    let (mut client, _) = listener.accept().await.unwrap();
-                    let mut server = TcpStream::connect(&database).await.unwrap();
-                    let mut heard = heard.clone();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
-                            _ = async { heard.wait_for(|silent| *silent).await.map(drop) } => {
-                                std::future::pending::<()>().await;
-                            }
-                        }
-                    });
+                    let (client, _) = listener.accept().await.unwrap();
+                    tokio::spawn(connection.clone().carry(client));
                 }
             });
             Self {
@@ -919,33 +977,14 @@ mod tests {
         // Another replica holds the client's lock, so all five wait inside it.
         let client = fresh_client();
         let mut holder = PgConnection::connect(&url).await?;
-        let mut held = holder.begin().await?;
-        lock_client(&mut held, &client.to_string()).await?;
+        let mut held = ClientTx::lock(holder.begin().await?, &client).await?;
         let calls: Vec<_> = (0..MAX_CONNECTIONS)
             .map(|_| {
                 let store = store.clone();
                 tokio::spawn(async move { store.try_lease(&client, 1, LEASE).await })
             })
             .collect();
-        // Nothing announces a wait for a lock, and it lasts a second at most.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_locks AS waiting JOIN pg_locks AS held \
-                     USING (locktype, database, classid, objid, objsubid) \
-                     WHERE held.pid = pg_backend_pid() AND held.granted \
-                     AND locktype = 'advisory' AND NOT waiting.granted",
-                )
-                .fetch_one(&mut *held)
-                .await?;
-                if waiting == i64::from(MAX_CONNECTIONS) {
-                    return Ok::<_, StoreError>(());
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("five calls wait for the lock at once")?;
+        held.waited_on_by(MAX_CONNECTIONS).await?;
         line.silent.send_replace(true);
         held.commit().await?;
 
