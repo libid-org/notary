@@ -412,7 +412,7 @@ impl NotaryState {
             // outbound pump's read half keeps the pipe open to the deadline.
             let _ = pipe_writer.shutdown().await;
         }));
-        let outbound_task = AbortOnDrop::new(tokio::spawn(async move {
+        let mut outbound_task = AbortOnDrop::new(tokio::spawn(async move {
             let mut buf = vec![0u8; RELAY_READ_BYTES];
             loop {
                 match pipe_reader.read(&mut buf).await {
@@ -497,7 +497,7 @@ impl NotaryState {
                     Err(error)
                 }
             };
-            if let Err(error) = outbound_task.into_inner().await {
+            if let Err(error) = outbound_task.handle_mut().await {
                 tracing::error!(%error, "ProxyMode WebSocket outbound pump join error");
             }
             result
@@ -721,7 +721,7 @@ impl NotaryState {
 
         let io = match finished_driver {
             Some(res) => res,
-            None => driver_task.into_inner().await,
+            None => driver_task.handle_mut().await,
         }
         .map_err(|e| Error::NotaryServer {
             detail: format!("driver join: {e}"),
