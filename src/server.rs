@@ -674,10 +674,19 @@ mod tests {
         /// Reveals the whole transcript and the server's name, and answers the
         /// attestation, with the socket it came on.
         async fn attested(&mut self) -> (AttestationWire, impl AsyncRead + Unpin);
+
+        /// Reveals the same, and answers the socket the attestation comes on.
+        async fn reveal_all(&mut self) -> impl AsyncRead + Unpin;
     }
 
     impl Attested for SdkProver {
         async fn attested(&mut self) -> (AttestationWire, impl AsyncRead + Unpin) {
+            let mut io = self.reveal_all().await;
+            let attestation = read_msg(&mut io).await.unwrap();
+            (attestation, io)
+        }
+
+        async fn reveal_all(&mut self) -> impl AsyncRead + Unpin {
             let transcript = self.transcript().unwrap();
             self.reveal(
                 Reveal::new()
@@ -688,9 +697,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut io = self.finish().await.unwrap().compat();
-            let attestation = read_msg(&mut io).await.unwrap();
-            (attestation, io)
+            self.finish().await.unwrap().compat()
         }
     }
 }
