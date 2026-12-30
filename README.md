@@ -84,7 +84,7 @@ Flags or environment variables:
 | `--signing-key` | `SIGNING_KEY` | — | Hex secp256k1 key, or an AWS KMS key id, `alias/<name>` or ARN; with KMS the private material never enters the process |
 | `--max-sessions` | `NOTARY_MAX_SESSIONS` | `1024` | Concurrent ProxyMode sessions on the public port; past it the upgrade is refused with 503 |
 | `--internal-max-sessions` | `NOTARY_INTERNAL_MAX_SESSIONS` | `1024` | Concurrent ProxyMode sessions on the internal route; its own pool |
-| `--proxy-max-bytes` | `NOTARY_PROXY_MAX_BYTES` | `10000000` | Bytes one ProxyMode session may relay, both directions; crossing it aborts the session with close code 1008, nothing attested |
+| `--proxy-max-bytes` | `NOTARY_PROXY_MAX_BYTES` | `10000000` | Bytes one ProxyMode session may relay, both directions; crossing it aborts the session with close code 1008, nothing attested. An attestation over 512 KiB as sent closes with 1009 |
 | `--mpc-max-sessions` | `NOTARY_MPC_MAX_SESSIONS` | `4x` | Concurrent MPC-TLS sessions: a count (`16`) or per-core multiplier (`4x`); provers past it wait, never refused |
 | `--connection-deadline-secs` | `NOTARY_CONNECTION_DEADLINE_SECS` | `300` | Lifetime of one session on either transport, queue time included |
 | `--setup-deadline-secs` | `NOTARY_SETUP_DEADLINE_SECS` | `15` | How long a connection may sit before its request headers, and then before its session, arrive; until then it holds no slot |
