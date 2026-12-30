@@ -67,7 +67,9 @@ seconds. A target that cannot be reached ends the session during the request:
 the WebSocket closes with code 1011 and the reason `UPSTREAM_CONNECT_FAILED`,
 and the log has the cause. A session whose setup fails, because what the browser
 sent did not check out, closes with code 1011 and the reason `SETUP_FAILED`; the
-log has the verifier's error.
+log has the verifier's error. An attestation of more than 512 KiB as sent, about
+160 KB of revealed data, is not sent: the WebSocket closes with code 1009 and the
+reason `ATTESTATION_TOO_LARGE`.
 
 ## Configuration
 

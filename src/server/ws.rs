@@ -410,6 +410,7 @@ impl NotaryState {
         };
         let inbound_task = AbortOnDrop::new(tokio::spawn(inbound.pump(first)));
         let outbound = Outbound {
+            peer,
             ws: ws_tx,
             pipe: pipe_reader,
         };
@@ -785,11 +786,16 @@ const SETUP_FAILED: &str = "SETUP_FAILED";
 /// the same for every cause; the log has the cause.
 const UPSTREAM_CONNECT_FAILED: &str = "UPSTREAM_CONNECT_FAILED";
 
+/// The close reason of a session whose attestation has no room within
+/// [`CLIENT_BACKLOG_BYTES`].
+const ATTESTATION_TOO_LARGE: &str = "ATTESTATION_TOO_LARGE";
+
 /// How a ProxyMode WebSocket ends once the session is over: with the
 /// attestation and a clean close, or with a close frame that says why there is
 /// none. The pump owns the sink, so the session hands it the ending.
 enum SessionEnd {
-    /// The framed attestation, then a normal close.
+    /// The framed attestation, then a normal close, or a close frame that says
+    /// that it is too large to send.
     Attested(Vec<u8>),
     /// No attestation; the frame tells the browser what cut it off.
     Aborted(CloseFrame),
@@ -827,6 +833,7 @@ impl Inbound {
 
 /// What the session sends, on its way to the browser.
 struct Outbound {
+    peer: SocketAddr,
     ws: SplitSink<WebSocket, Message>,
     pipe: ReadHalf<DuplexStream>,
 }
@@ -849,10 +856,15 @@ impl Outbound {
         match end.await {
             Ok(SessionEnd::Attested(frame)) => {
                 let bytes = frame.len();
-                if let Err(error) = self.ws.send(Message::Binary(frame.into())).await {
-                    tracing::warn!(bytes, %error, "ProxyMode: attestation not sent");
-                }
-                let _ = self.ws.send(Message::Close(None)).await;
+                let sent = self.ws.send(Message::Binary(frame.into())).await;
+                let close = sent.err().map(|error| {
+                    tracing::warn!(peer = %self.peer, bytes, %error, "ProxyMode: attestation not sent");
+                    CloseFrame {
+                        code: CloseCode::Size.into(),
+                        reason: ATTESTATION_TOO_LARGE.into(),
+                    }
+                });
+                let _ = self.ws.send(Message::Close(close)).await;
             }
             Ok(SessionEnd::Aborted(close)) => {
                 let _ = self.ws.send(Message::Close(Some(close))).await;
@@ -1282,6 +1294,7 @@ mod tests {
             SERVER_DOMAIN,
         };
         use tokio::{
+            io::AsyncReadExt,
             net::TcpListener,
             task::JoinHandle,
             time::{
@@ -1415,13 +1428,9 @@ mod tests {
             assert!(waited <= bound, "{waited} bytes waited, over {bound}");
         }
 
-        /// The attestation of the largest session that the browser client
-        /// takes, 4 KiB sent and 32 KiB received with all of it revealed,
-        /// arrives and is less than half of [`CLIENT_BACKLOG_BYTES`].
-        #[tokio::test(flavor = "multi_thread")]
-        async fn the_largest_attestation_fits_what_may_wait() {
-            const SENT: usize = 4 * 1024;
-            const RECEIVED: usize = 32 * 1024;
+        /// Runs a session of `sent` and `received` bytes and reveals all of it.
+        /// Answers what the browser saw.
+        async fn revealed(sent: usize, received: usize) -> BrowserSide {
             // What the request and the response hold besides the filler.
             const HEADERS: usize = 256;
 
@@ -1442,29 +1451,56 @@ mod tests {
             });
 
             let (browser_io, pump) = browser(notary_addr, Tier::Internal).await;
-            let size = RECEIVED - HEADERS;
+            let size = received - HEADERS;
             let request =
                 HttpRequest::get(format!("https://{SERVER_DOMAIN}/bytes?size={size}"))
                     .header("Host", SERVER_DOMAIN)
                     .header("Connection", "close")
-                    .header("X-Filler", "z".repeat(SENT - HEADERS));
+                    .header("X-Filler", "z".repeat(sent - HEADERS));
             let session = async {
                 let mut prover = SdkProver::new(prover_config).unwrap();
                 prover.setup(browser_io.compat()).await.unwrap();
                 let response = prover.send_request_proxy(request).await.unwrap();
                 assert_eq!(response.status, 200);
-                let (attestation, _) = prover.attested().await;
-                attestation
+                let mut io = prover.reveal_all().await;
+                io.read_to_end(&mut Vec::new()).await.unwrap();
+                pump.await.unwrap()
             };
-            let attestation = timeout(Duration::from_secs(30), session).await.unwrap();
-            let seen = pump.await.unwrap();
-            let sent = seen.binary.last().unwrap().len();
-            assert!(attestation.attested_data.len() > size);
-            assert!(2 * sent < CLIENT_BACKLOG_BYTES, "{sent} bytes");
+            let seen = timeout(Duration::from_secs(30), session).await.unwrap();
 
             target_task.await.unwrap();
             notary_task.abort();
             drop(session_slot);
+            seen
+        }
+
+        /// The attestation of the largest session that the browser client
+        /// takes, 4 KiB sent and 32 KiB received with all of it revealed,
+        /// arrives and is less than half of [`CLIENT_BACKLOG_BYTES`].
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_largest_attestation_fits_what_may_wait() {
+            const RECEIVED: usize = 32 * 1024;
+            let seen = revealed(4 * 1024, RECEIVED).await;
+
+            assert_eq!(seen.end, End::Clean);
+            let frame = seen.binary.last().unwrap();
+            let attestation: AttestationWire =
+                serde_json::from_slice(&frame[4..]).unwrap();
+            assert!(attestation.attested_data.len() > RECEIVED);
+            let sent = frame.len();
+            assert!(2 * sent < CLIENT_BACKLOG_BYTES, "{sent} bytes");
+        }
+
+        /// A session whose attestation is over [`CLIENT_BACKLOG_BYTES`] ends
+        /// with a close frame that names the reason.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_attestation_over_what_may_wait_is_a_named_close() {
+            let seen = revealed(4 * 1024, CLIENT_BACKLOG_BYTES / 2).await;
+
+            assert_eq!(
+                seen.end,
+                End::Closed(CloseCode::Size.into(), "ATTESTATION_TOO_LARGE".into())
+            );
         }
 
         /// A target that refuses the connection ends the session the way the
