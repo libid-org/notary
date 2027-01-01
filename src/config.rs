@@ -120,7 +120,8 @@ pub struct NotaryServerConfig {
     /// network, not for a slow client.
     ///
     /// On the HTTP port it also bounds how long an answer may wait for its
-    /// client, and how long a stop waits for a connection.
+    /// client. A stop waits for the sessions alone: the process exits once they
+    /// have ended, and cuts off every other HTTP connection.
     #[arg(
         long,
         env = "NOTARY_SETUP_DEADLINE_SECS",
