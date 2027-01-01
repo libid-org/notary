@@ -29,6 +29,7 @@ use futures_util::{
 use notary::{
     server,
     NotaryServerConfig,
+    NotaryServerHandle,
 };
 use serde::Deserialize;
 use tokio::{
@@ -315,21 +316,28 @@ impl UntilClosed for TcpStream {
     }
 }
 
+/// A server with both ProxyMode routes, whose setup deadline is `deadline`.
+async fn server_with_setup_deadline(deadline: Duration) -> NotaryServerHandle {
+    let (handle, _) = common::start_server(|ws_port| {
+        parse(&[
+            "--ws-port",
+            &ws_port.to_string(),
+            "--internal-proxy-route",
+            "--setup-deadline-secs",
+            &deadline.as_secs().to_string(),
+        ])
+    })
+    .await;
+    handle
+}
+
 /// A connection that has not sent its request headers by the setup deadline
 /// is closed, whether it sent nothing or half a request. Until then it holds
 /// nothing a limit counts, so the deadline is its only bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_without_a_request_is_closed_at_the_setup_deadline() {
     let deadline = Duration::from_secs(1);
-    let (handle, _) = common::start_server(|ws_port| {
-        parse(&[
-            "--ws-port",
-            &ws_port.to_string(),
-            "--setup-deadline-secs",
-            &deadline.as_secs().to_string(),
-        ])
-    })
-    .await;
+    let handle = server_with_setup_deadline(deadline).await;
     let addr = handle.ws_local_addr().unwrap();
 
     for opening in ["", "GET /info HTTP/1.1\r\nHost: notary\r\n"] {
@@ -359,15 +367,7 @@ async fn small_buffer(addr: SocketAddr) -> TcpStream {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_has_a_time_limit() {
     let deadline = Duration::from_secs(1);
-    let (handle, _) = common::start_server(|ws_port| {
-        parse(&[
-            "--ws-port",
-            &ws_port.to_string(),
-            "--setup-deadline-secs",
-            &deadline.as_secs().to_string(),
-        ])
-    })
-    .await;
+    let handle = server_with_setup_deadline(deadline).await;
     let started = std::time::Instant::now();
     let mut socket = small_buffer(handle.ws_local_addr().unwrap()).await;
 
@@ -386,16 +386,7 @@ async fn an_answer_has_a_time_limit() {
 async fn a_session_is_not_under_the_limit_of_an_answer() {
     const PINGS: usize = 100_000;
     let deadline = Duration::from_secs(1);
-    let (handle, _) = common::start_server(|ws_port| {
-        parse(&[
-            "--ws-port",
-            &ws_port.to_string(),
-            "--internal-proxy-route",
-            "--setup-deadline-secs",
-            &deadline.as_secs().to_string(),
-        ])
-    })
-    .await;
+    let handle = server_with_setup_deadline(deadline).await;
     let addr = handle.ws_local_addr().unwrap();
     let (mut session, _) = client_async(internal_url(addr), small_buffer(addr).await)
         .await
