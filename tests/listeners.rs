@@ -12,6 +12,7 @@ use common::{
 
 use std::{
     io::Read,
+    net::SocketAddr,
     process::{
         Child,
         Command,
@@ -21,7 +22,10 @@ use std::{
 };
 
 use clap::Parser;
-use futures_util::SinkExt;
+use futures_util::{
+    SinkExt,
+    StreamExt,
+};
 use notary::{
     server,
     NotaryServerConfig,
@@ -32,13 +36,17 @@ use tokio::{
         AsyncReadExt,
         AsyncWriteExt,
     },
-    net::TcpStream,
+    net::{
+        TcpSocket,
+        TcpStream,
+    },
     time::{
         sleep,
         timeout,
     },
 };
 use tokio_tungstenite::{
+    client_async,
     connect_async,
     tungstenite::{
         client::IntoClientRequest,
@@ -337,6 +345,88 @@ async fn a_connection_without_a_request_is_closed_at_the_setup_deadline() {
         );
         assert_eq!(reply, "", "opening {opening:?}");
     }
+    handle.shutdown();
+}
+
+/// A connection whose receive buffer is as small as the system allows.
+async fn small_buffer(addr: SocketAddr) -> TcpStream {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.connect(addr).await.unwrap()
+}
+
+/// An answer that is not taken by the setup deadline ends the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_has_a_time_limit() {
+    let deadline = Duration::from_secs(1);
+    let (handle, _) = common::start_server(|ws_port| {
+        parse(&[
+            "--ws-port",
+            &ws_port.to_string(),
+            "--setup-deadline-secs",
+            &deadline.as_secs().to_string(),
+        ])
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let mut socket = small_buffer(handle.ws_local_addr().unwrap()).await;
+
+    let requests = "GET /info HTTP/1.1\r\nHost: notary\r\n\r\n".repeat(500);
+    let closed = async { while socket.write_all(requests.as_bytes()).await.is_ok() {} };
+    timeout(deadline * 10, closed)
+        .await
+        .expect("the answers wait without a limit");
+    assert!(started.elapsed() >= deadline, "closed before the deadline");
+    handle.shutdown();
+}
+
+/// The limit of an answer is not one of a session: what a session sends may
+/// wait past the setup deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_not_under_the_limit_of_an_answer() {
+    const PINGS: usize = 100_000;
+    let deadline = Duration::from_secs(1);
+    let (handle, _) = common::start_server(|ws_port| {
+        parse(&[
+            "--ws-port",
+            &ws_port.to_string(),
+            "--internal-proxy-route",
+            "--setup-deadline-secs",
+            &deadline.as_secs().to_string(),
+        ])
+    })
+    .await;
+    let addr = handle.ws_local_addr().unwrap();
+    let (mut session, _) = client_async(internal_url(addr), small_buffer(addr).await)
+        .await
+        .unwrap();
+    let first = Message::Binary(b"\x16\x03\x01".to_vec().into());
+    session.send(first).await.unwrap();
+    for _ in 0..PINGS {
+        session
+            .feed(Message::Ping(vec![0; 125].into()))
+            .await
+            .unwrap();
+    }
+    session.flush().await.unwrap();
+    sleep(deadline * 3).await;
+
+    session.send(Message::Ping("last".into())).await.unwrap();
+    let answers = async {
+        let mut before = 0;
+        loop {
+            match session.next().await.unwrap().unwrap() {
+                Message::Pong(answer) if answer == "last" => return before,
+                Message::Pong(_) => before += 1,
+                _ => {}
+            }
+        }
+    };
+    let before = timeout(Duration::from_secs(10), answers)
+        .await
+        .expect("the last ping was not answered");
+    // With no room left an answer to a ping is dropped.
+    assert!(before < PINGS, "the answers never had to wait");
     handle.shutdown();
 }
 
