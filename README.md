@@ -88,7 +88,7 @@ Flags or environment variables:
 | `--proxy-max-bytes` | `NOTARY_PROXY_MAX_BYTES` | `10000000` | Bytes one ProxyMode session may relay, both directions; crossing it aborts the session with close code 1008, nothing attested. An attestation over 512 KiB as sent closes with 1009 |
 | `--mpc-max-sessions` | `NOTARY_MPC_MAX_SESSIONS` | `4x` | Concurrent MPC-TLS sessions: a count (`16`) or per-core multiplier (`4x`); provers past it wait, never refused |
 | `--connection-deadline-secs` | `NOTARY_CONNECTION_DEADLINE_SECS` | `300` | Lifetime of one session on either transport, queue time included. An HTTP connection that starts no session lives as long, then finishes the request in progress and closes |
-| `--setup-deadline-secs` | `NOTARY_SETUP_DEADLINE_SECS` | `15` | How long a connection may sit before its request headers, and then before its session, arrive; until then it holds no slot. An HTTP answer may wait as long for its client, and a stop for an HTTP connection |
+| `--setup-deadline-secs` | `NOTARY_SETUP_DEADLINE_SECS` | `15` | How long a connection may sit before its request headers, and then before its session, arrive; until then it holds no slot. An HTTP answer may wait as long for its client |
 | `--max-sessions-per-ip` | `NOTARY_MAX_SESSIONS_PER_IP` | `4` | Concurrent public sessions one client may hold; past it close code 1013. One browser identity flow opens two. `0` disables |
 | `--per-ip-upgrades` | `NOTARY_PER_IP_UPGRADES` | `10/1m,60/30m,100/1h` | Sessions one client may start per window, `<count>/<window>`; every window must have room. Empty disables |
 | `--per-ip-bytes` | `NOTARY_PER_IP_BYTES` | `100MB/1m,600MB/30m,1GB/1h` | Bytes one client may relay per window, `<size>/<window>`; charged when a session ends, refused at the next upgrade. Empty disables |
@@ -208,7 +208,8 @@ and `linux/arm64`.
   beyond that.
 - `terminationGracePeriodSeconds` above `--setup-deadline-secs` +
   `--connection-deadline-secs` (defaults: 315): SIGTERM drains the sessions
-  in flight, and a shorter grace period kills them mid-attestation. A second
+  in flight, and a shorter grace period kills them mid-attestation. The process
+  exits once they have ended, and cuts off every other HTTP connection. A second
   SIGTERM ends the drain at once, still with exit 0.
 - ALB health check at `GET /healthcheck` on the public port; it answers 503
   from SIGTERM until exit. An idle pod exits within milliseconds of SIGTERM,
