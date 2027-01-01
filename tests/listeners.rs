@@ -316,19 +316,29 @@ impl UntilClosed for TcpStream {
     }
 }
 
-/// A server with both ProxyMode routes, whose setup deadline is `deadline`.
-async fn server_with_setup_deadline(deadline: Duration) -> NotaryServerHandle {
+/// A server with both ProxyMode routes and these deadlines.
+async fn server_with_deadlines(
+    setup: Duration,
+    connection: Duration,
+) -> NotaryServerHandle {
     let (handle, _) = common::start_server(|ws_port| {
         parse(&[
             "--ws-port",
             &ws_port.to_string(),
             "--internal-proxy-route",
             "--setup-deadline-secs",
-            &deadline.as_secs().to_string(),
+            &setup.as_secs().to_string(),
+            "--connection-deadline-secs",
+            &connection.as_secs().to_string(),
         ])
     })
     .await;
     handle
+}
+
+/// A server with both ProxyMode routes, whose setup deadline is `deadline`.
+async fn server_with_setup_deadline(deadline: Duration) -> NotaryServerHandle {
+    server_with_deadlines(deadline, Duration::from_secs(300)).await
 }
 
 /// A connection that has not sent its request headers by the setup deadline
@@ -418,6 +428,59 @@ async fn a_session_is_not_under_the_limit_of_an_answer() {
         .expect("the last ping was not answered");
     // With no room left an answer to a ping is dropped.
     assert!(before < PINGS, "the answers never had to wait");
+    handle.shutdown();
+}
+
+/// A connection that keeps asking, and takes each answer, ends at the
+/// connection deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_connection_has_a_time_limit() {
+    let deadline = Duration::from_secs(2);
+    let handle = server_with_deadlines(Duration::from_secs(1), deadline).await;
+    let started = std::time::Instant::now();
+    let mut socket = TcpStream::connect(handle.ws_local_addr().unwrap())
+        .await
+        .unwrap();
+
+    let asking = async {
+        let mut answer = [0; 1024];
+        let mut answers = 0;
+        loop {
+            let request = b"GET /healthcheck HTTP/1.1\r\nHost: notary\r\n\r\n";
+            if socket.write_all(request).await.is_err() {
+                return answers;
+            }
+            match socket.read(&mut answer).await {
+                Ok(0) | Err(_) => return answers,
+                Ok(_) => answers += 1,
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let answers = timeout(deadline * 5, asking)
+        .await
+        .expect("the connection lasts without a limit");
+    assert!(started.elapsed() >= deadline, "closed before the deadline");
+    assert!(answers > 1, "the connection was not kept between requests");
+    handle.shutdown();
+}
+
+/// A session has the whole connection deadline from its own start, however
+/// long its connection was open before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_not_under_the_limit_of_its_http_connection() {
+    let deadline = Duration::from_secs(3);
+    let handle = server_with_deadlines(Duration::from_secs(15), deadline).await;
+    let url = internal_url(handle.ws_local_addr().unwrap());
+    let (mut session, _) = connect_async(url).await.unwrap();
+    sleep(deadline * 2 / 3).await;
+
+    let first = Message::Binary(b"\x16\x03\x01".to_vec().into());
+    session.send(first).await.unwrap();
+    assert!(
+        session.holds(deadline * 2 / 3).await,
+        "the session ended with the limit of its connection"
+    );
     handle.shutdown();
 }
 
