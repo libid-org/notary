@@ -4,7 +4,11 @@
 
 use std::{
     fmt,
-    io,
+    future::pending,
+    io::{
+        self,
+        IoSlice,
+    },
     num::NonZeroUsize,
     pin::Pin,
     str::FromStr,
@@ -19,12 +23,20 @@ use std::{
         Context,
         Poll,
     },
+    time::Duration,
 };
 
-use tokio::io::{
-    AsyncRead,
-    AsyncWrite,
-    ReadBuf,
+use tokio::{
+    io::{
+        AsyncRead,
+        AsyncWrite,
+        ReadBuf,
+    },
+    sync::watch,
+    time::{
+        timeout,
+        Instant,
+    },
 };
 
 /// Bytes one relay read takes from a socket at a time: a few TLS records.
@@ -306,6 +318,114 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PeekedIo<T> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// A stream that tells its [`Untaken`] since when a write waits for the peer.
+///
+/// The wait begins with the first write that finds no room and is over at the
+/// next flush, which the writer asks for once nothing is left to write. A peer
+/// that takes a little at a time therefore gains no time by it.
+#[derive(Debug)]
+pub struct AnswerIo<T> {
+    inner: T,
+    waits_since: watch::Sender<Option<Instant>>,
+}
+
+impl<T> AnswerIo<T> {
+    /// Wrap `inner`, and the view of what its peer has not taken.
+    pub fn new(inner: T) -> (Self, Untaken) {
+        let (waits_since, seen) = watch::channel(None);
+        (Self { inner, waits_since }, Untaken(seen))
+    }
+
+    /// Notes whether `written` found room.
+    fn note<R>(&self, written: Poll<R>) -> Poll<R> {
+        if written.is_pending() {
+            self.waits_since.send_if_modified(|since| {
+                let begins = since.is_none();
+                since.get_or_insert_with(Instant::now);
+                begins
+            });
+        }
+        written
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for AnswerIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for AnswerIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.note(written)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.note(written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut this.inner).poll_flush(cx);
+        if flushed.is_ready() {
+            this.waits_since
+                .send_if_modified(|since| since.take().is_some());
+        }
+        flushed
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// What the peer of an [`AnswerIo`] has not taken yet.
+#[derive(Debug)]
+pub struct Untaken(watch::Receiver<Option<Instant>>);
+
+impl Untaken {
+    /// Returns once a write has waited for `limit`; never, if none does.
+    pub async fn past(&mut self, limit: Duration) {
+        loop {
+            let since = *self.0.borrow_and_update();
+            let changed = match since {
+                None => self.0.changed().await,
+                Some(since) => {
+                    let left = limit.saturating_sub(since.elapsed());
+                    match timeout(left, self.0.changed()).await {
+                        Ok(changed) => changed,
+                        Err(_) => return,
+                    }
+                }
+            };
+            if changed.is_err() {
+                // The stream is gone, and nothing waits any more.
+                return pending().await;
+            }
+        }
     }
 }
 

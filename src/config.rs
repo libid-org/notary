@@ -114,6 +114,9 @@ pub struct NotaryServerConfig {
     /// without speaking the protocol, and hold it for the whole connection
     /// deadline. A real client sends immediately; the default is for a slow
     /// network, not for a slow client.
+    ///
+    /// On the HTTP port it also bounds how long an answer may wait for its
+    /// client, and how long a stop waits for a connection.
     #[arg(
         long,
         env = "NOTARY_SETUP_DEADLINE_SECS",

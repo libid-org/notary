@@ -70,6 +70,7 @@ use tokio::{
         watch,
         Semaphore,
     },
+    time::timeout,
 };
 use tokio_util::task::TaskTracker;
 use tower::Service;
@@ -83,7 +84,10 @@ use crate::{
         Error,
         Result,
     },
-    limits::available_cores,
+    limits::{
+        available_cores,
+        AnswerIo,
+    },
     store::{
         LimitStore,
         Store,
@@ -165,7 +169,7 @@ impl NotaryServerHandle {
             deadline_secs = self.drain_deadline.as_secs(),
             "draining: no new sessions; waiting for the ones in flight"
         );
-        match tokio::time::timeout(self.drain_deadline, self.in_flight.wait()).await {
+        match timeout(self.drain_deadline, self.in_flight.wait()).await {
             Ok(()) => tracing::info!("drained: every session finished"),
             Err(_) => tracing::warn!(
                 sessions = self.in_flight.len(),
@@ -480,7 +484,7 @@ pub async fn run_with(
         let server = HttpServer {
             app: router(state.clone(), config.internal_proxy_route),
             phase: state.phase.clone(),
-            header_deadline: state.setup_deadline,
+            setup_deadline: state.setup_deadline,
         };
         tokio::spawn(server.serve(listener));
     }
@@ -525,13 +529,14 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 ///
 /// HTTP/1.1 only: the balancer speaks nothing else to a target and the
 /// WebSocket upgrade is HTTP/1.1. A connection that has not sent its
-/// request headers within `header_deadline` is closed; until it has, it
-/// holds no token, no slot and no client, so this is its only bound.
+/// request headers within `setup_deadline` is closed; until it has, it
+/// holds no token, no slot and no client, so this is its only bound. An answer
+/// that its client does not take, and a stop, may last as long.
 #[derive(Clone)]
 struct HttpServer {
     app: Router,
     phase: watch::Receiver<Phase>,
-    header_deadline: Duration,
+    setup_deadline: Duration,
 }
 
 impl HttpServer {
@@ -572,24 +577,37 @@ impl HttpServer {
 
     /// One HTTP/1.1 connection, served until the peer is done with it or the
     /// phase reaches `Stopped`, when it is told to finish the request in
-    /// progress and close. A WebSocket upgrade hands the stream to its session
-    /// and ends the connection here.
+    /// progress and close. It is cut off once an answer has waited for the peer,
+    /// or the stop for the connection, as long as the setup deadline. A WebSocket
+    /// upgrade hands the stream to its session and ends the connection here, and
+    /// these limits with it: the session has its own.
     async fn connection(
         mut self,
         stream: TcpStream,
         peer: SocketAddr,
         service: AddExtension<Router, ConnectInfo<SocketAddr>>,
     ) {
+        let (stream, mut untaken) = AnswerIo::new(stream);
         let mut connection = pin!(http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(self.header_deadline)
+            .header_read_timeout(self.setup_deadline)
             .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
             .with_upgrades());
         let served = tokio::select! {
             served = connection.as_mut() => served,
+            () = untaken.past(self.setup_deadline) => {
+                tracing::debug!(%peer, "HTTP connection closed: its answer was not taken in time");
+                return;
+            }
             () = self.stopped() => {
                 connection.as_mut().graceful_shutdown();
-                connection.await
+                match timeout(self.setup_deadline, connection).await {
+                    Ok(served) => served,
+                    Err(_) => {
+                        tracing::debug!(%peer, "HTTP connection closed: it did not end in time");
+                        return;
+                    }
+                }
             }
         };
         if let Err(error) = served {
@@ -627,6 +645,8 @@ impl AcceptError for std::io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use libid_signer::{
         ManagedSigner,
         SignerSource,
@@ -641,8 +661,31 @@ mod tests {
         SdkProver,
     };
     use tlsn_server_fixture_certs::SERVER_DOMAIN;
-    use tokio::io::AsyncRead;
+    use tokio::{
+        io::{
+            AsyncRead,
+            AsyncWriteExt,
+        },
+        net::{
+            TcpListener,
+            TcpStream,
+        },
+        sync::watch,
+        time::timeout,
+    };
     use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+    use super::{
+        router,
+        HttpServer,
+        NotaryState,
+        Phase,
+    };
+    use crate::store::{
+        FakeStore,
+        Gate,
+        Store,
+    };
 
     /// Each session test drives a real MPC-TLS or ProxyMode setup, which is
     /// CPU-heavy in a debug build. Run at once on a 4-vCPU CI runner they
@@ -660,6 +703,47 @@ mod tests {
             .build_managed(None)
             .await
             .unwrap()
+    }
+
+    /// A request still at work when the server stops is waited for no longer than
+    /// the setup deadline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_has_a_time_limit() {
+        let gate = Gate::new();
+        let mut state = NotaryState::for_tests(test_signer().await);
+        state.limits = Store::Fake(FakeStore::parked(&gate));
+        let (phase, watched) = watch::channel(Phase::Running);
+        let server = HttpServer {
+            app: router(state, false),
+            phase: watched,
+            setup_deadline: Duration::from_secs(1),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = tokio::spawn(server.serve(listener));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /notarize-proxy HTTP/1.1\r\n\
+                  Host: notary\r\n\
+                  X-Forwarded-For: 203.0.113.7\r\n\
+                  Connection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\
+                  Sec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("the request never reached the store");
+
+        phase.send(Phase::Stopped).unwrap();
+        timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the shutdown waits for the request without a limit")
+            .unwrap();
     }
 
     /// The request that a session sends to the fixture server.
