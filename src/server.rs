@@ -676,7 +676,10 @@ mod tests {
             TcpStream,
         },
         sync::watch,
-        time::timeout,
+        time::{
+            timeout,
+            Instant,
+        },
     };
     use tokio_util::compat::FuturesAsyncReadCompatExt;
 
@@ -718,11 +721,12 @@ mod tests {
         let mut state = NotaryState::for_tests(test_signer().await);
         state.limits = Store::Fake(FakeStore::parked(&gate));
         let (phase, watched) = watch::channel(Phase::Running);
+        let setup_deadline = Duration::from_secs(1);
         let server = HttpServer {
             connection_deadline: state.connection_deadline,
             app: router(state, false),
             phase: watched,
-            setup_deadline: Duration::from_secs(1),
+            setup_deadline,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -745,11 +749,16 @@ mod tests {
             .await
             .expect("the request never reached the store");
 
+        let stopped = Instant::now();
         phase.send(Phase::Stopped).unwrap();
         timeout(Duration::from_secs(5), served)
             .await
             .expect("the shutdown waits for the request without a limit")
             .unwrap();
+        assert!(
+            stopped.elapsed() >= setup_deadline,
+            "the shutdown did not wait for the request"
+        );
     }
 
     /// The request that a session sends to the fixture server.
