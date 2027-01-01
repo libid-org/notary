@@ -87,7 +87,7 @@ Flags or environment variables:
 | `--internal-max-sessions` | `NOTARY_INTERNAL_MAX_SESSIONS` | `1024` | Concurrent ProxyMode sessions on the internal route; its own pool |
 | `--proxy-max-bytes` | `NOTARY_PROXY_MAX_BYTES` | `10000000` | Bytes one ProxyMode session may relay, both directions; crossing it aborts the session with close code 1008, nothing attested. An attestation over 512 KiB as sent closes with 1009 |
 | `--mpc-max-sessions` | `NOTARY_MPC_MAX_SESSIONS` | `4x` | Concurrent MPC-TLS sessions: a count (`16`) or per-core multiplier (`4x`); provers past it wait, never refused |
-| `--connection-deadline-secs` | `NOTARY_CONNECTION_DEADLINE_SECS` | `300` | Lifetime of one session on either transport, queue time included |
+| `--connection-deadline-secs` | `NOTARY_CONNECTION_DEADLINE_SECS` | `300` | Lifetime of one session on either transport, queue time included. An HTTP connection that starts no session lives as long, then finishes the request in progress and closes |
 | `--setup-deadline-secs` | `NOTARY_SETUP_DEADLINE_SECS` | `15` | How long a connection may sit before its request headers, and then before its session, arrive; until then it holds no slot. An HTTP answer may wait as long for its client, and a stop for an HTTP connection |
 | `--max-sessions-per-ip` | `NOTARY_MAX_SESSIONS_PER_IP` | `4` | Concurrent public sessions one client may hold; past it close code 1013. One browser identity flow opens two. `0` disables |
 | `--per-ip-upgrades` | `NOTARY_PER_IP_UPGRADES` | `10/1m,60/30m,100/1h` | Sessions one client may start per window, `<count>/<window>`; every window must have room. Empty disables |

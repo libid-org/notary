@@ -485,6 +485,7 @@ pub async fn run_with(
             app: router(state.clone(), config.internal_proxy_route),
             phase: state.phase.clone(),
             setup_deadline: state.setup_deadline,
+            connection_deadline: state.connection_deadline,
         };
         tokio::spawn(server.serve(listener));
     }
@@ -531,12 +532,14 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 /// WebSocket upgrade is HTTP/1.1. A connection that has not sent its
 /// request headers within `setup_deadline` is closed; until it has, it
 /// holds no token, no slot and no client, so this is its only bound. An answer
-/// that its client does not take, and a stop, may last as long.
+/// that its client does not take may wait as long. `connection_deadline` bounds
+/// the whole connection.
 #[derive(Clone)]
 struct HttpServer {
     app: Router,
     phase: watch::Receiver<Phase>,
     setup_deadline: Duration,
+    connection_deadline: Duration,
 }
 
 impl HttpServer {
@@ -575,12 +578,13 @@ impl HttpServer {
         connections.wait().await;
     }
 
-    /// One HTTP/1.1 connection, served until the peer is done with it or the
-    /// phase reaches `Stopped`, when it is told to finish the request in
-    /// progress and close. It is cut off once an answer has waited for the peer,
-    /// or the stop for the connection, as long as the setup deadline. A WebSocket
-    /// upgrade hands the stream to its session and ends the connection here, and
-    /// these limits with it: the session has its own.
+    /// One HTTP/1.1 connection, served until the peer is done with it, the
+    /// connection deadline passes or the phase reaches `Stopped`. Either of the
+    /// last two tells it to finish the request in progress and close, and cuts
+    /// it off if that takes longer than the setup deadline. An answer that waits
+    /// as long for the peer cuts it off too. A WebSocket upgrade hands the
+    /// stream to its session and ends the connection here, and these limits with
+    /// it: the session has its own.
     async fn connection(
         mut self,
         stream: TcpStream,
@@ -599,7 +603,8 @@ impl HttpServer {
                 tracing::debug!(%peer, "HTTP connection closed: its answer was not taken in time");
                 return;
             }
-            () = self.stopped() => {
+            // Past the deadline or stopped, it ends the same way.
+            _ = timeout(self.connection_deadline, self.stopped()) => {
                 connection.as_mut().graceful_shutdown();
                 match timeout(self.setup_deadline, connection).await {
                     Ok(served) => served,
@@ -714,6 +719,7 @@ mod tests {
         state.limits = Store::Fake(FakeStore::parked(&gate));
         let (phase, watched) = watch::channel(Phase::Running);
         let server = HttpServer {
+            connection_deadline: state.connection_deadline,
             app: router(state, false),
             phase: watched,
             setup_deadline: Duration::from_secs(1),

@@ -324,8 +324,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PeekedIo<T> {
 /// A stream that tells its [`Untaken`] since when a write waits for the peer.
 ///
 /// The wait begins with the first write that finds no room and is over at the
-/// next flush, which the writer asks for once nothing is left to write. A peer
-/// that takes a little at a time therefore gains no time by it.
+/// next flush, which the writer asks for once nothing is left to write. Taking
+/// a part of what is written does not end it. The next write that finds no room
+/// begins a new wait: this bounds each wait, not their sum.
 #[derive(Debug)]
 pub struct AnswerIo<T> {
     inner: T,

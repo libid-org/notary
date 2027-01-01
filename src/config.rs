@@ -98,6 +98,10 @@ pub struct NotaryServerConfig {
     /// connection is dropped and nothing is attested. A real session finishes
     /// in well under a minute even on a slow link, so the default is headroom,
     /// not a budget.
+    ///
+    /// An HTTP connection that starts no session may live as long, from the
+    /// moment it is accepted. It then finishes the request in progress, for
+    /// which it has the setup deadline, and closes.
     #[arg(
         long,
         env = "NOTARY_CONNECTION_DEADLINE_SECS",
